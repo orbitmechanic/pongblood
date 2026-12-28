@@ -5,7 +5,7 @@ Anomaly (the OpenCode team) — compiled to freestanding `wasm32` and played in
 the browser.
 
 The whole game simulation (physics, weather, upgrades, the adaptive rival,
-scoring, run structure) is Blood. `web/game.js` only reads the flat `f32`
+scoring, run structure) is Blood. `docs/game.js` only reads the flat `f32`
 state array the wasm exposes and draws it with Canvas 2D.
 
 ## Play
@@ -38,13 +38,13 @@ export PATH="$HOME/.blood/bin:$PATH"
 cd src
 blood check
 blood test
-blood build pong.main --emit cdylib --target wasm32-unknown-unknown -o ../web/pong.wasm
+blood build pong.main --emit cdylib --target wasm32-unknown-unknown -o ../docs/pong.wasm
 ```
 
 ## Run locally
 
 ```sh
-cd web
+cd docs
 python3 -m http.server 8000
 # open http://localhost:8000
 ```
@@ -61,7 +61,7 @@ src/            the Blood simulation
   game.blood      the tick loop: phases, paddle/ball physics, scoring
   main.blood      @export shims (pg_init, pg_tick, string getters)
   tests.blood     blood test assertions
-web/            the browser host
+docs/            the browser host
   game.js         Canvas 2D renderer reading the wasm state
   index.html, style.css
   pong.wasm       the compiled Blood module
