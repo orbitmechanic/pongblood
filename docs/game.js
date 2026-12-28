@@ -46,6 +46,7 @@ let keys = {};
 let pointerY = null;
 let wheelY = 0;                  // scroll-wheel driven target, in canvas units
 let wheelActive = 0;
+let pointerIdle = 0;   // seconds since the last pointer/wheel event
 let lastHit = 0, shake = 0, flash = 0, lightning = 0;
 let trail = [];
 let sparks = [];
@@ -132,7 +133,7 @@ function canvasPoint(ev) {
 canvas.addEventListener("pointerdown", (ev) => {
   initAudio();
   const p = canvasPoint(ev);
-  pointerY = p.y; wheelY = p.y;
+  pointerY = p.y; wheelY = p.y; pointerIdle = 0;
   const ph = st ? st[K.PHASE] : 0;
   if (ph === PH_CHOICE) {
     const idx = p.x < 480 ? 0 : (p.x < 800 ? 1 : 2);
@@ -145,7 +146,7 @@ canvas.addEventListener("pointerdown", (ev) => {
 canvas.addEventListener("pointermove", (ev) => {
   if (ev.pressure === 0 && ev.pointerType === "mouse" && !ev.buttons) return;
   const p = canvasPoint(ev);
-  pointerY = p.y; wheelY = p.y;
+  pointerY = p.y; wheelY = p.y; pointerIdle = 0;
 });
 canvas.addEventListener("pointerup", () => { pointerY = null; });
 
@@ -158,6 +159,7 @@ canvas.addEventListener("wheel", (ev) => {
   wheelY = Math.max(0, Math.min(H, wheelY + unit * 0.9));
   wheelActive = 1.0;
   pointerY = wheelY;
+  pointerIdle = 0;
 }, { passive: false });
 
 // ── main loop ────────────────────────────────────────────────────────────────
@@ -171,9 +173,14 @@ function loop(now) {
   let input = 0;
   if (keys["ArrowUp"] || keys["w"] || keys["W"]) input -= 1;
   if (keys["ArrowDown"] || keys["s"] || keys["S"]) input += 1;
-  if (pointerY !== null && st) {
+  // pointer or wheel aiming: only while it is actually being used, so the
+  // keyboard still works the moment you stop scrolling
+  pointerIdle += dt;
+  if (pointerY !== null && pointerIdle < 0.45 && st) {
     const py = st[K.PLY_Y];
     input = Math.max(-1, Math.min(1, (pointerY - py) / 48));
+  } else if (pointerY !== null) {
+    pointerY = null;
   }
   wheelActive = Math.max(0, wheelActive - dt * 1.4);
 
