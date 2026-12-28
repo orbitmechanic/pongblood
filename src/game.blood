@@ -261,10 +261,10 @@ pub fn tick(mut s: [f32], mut rp: [f32], dt: f32, input: f32, action: u32) -> f3
 
     // the moving ball drags a wake: one short ripple every 0.05 s, plus splash rings
     // on hard hits (handled above by the paddle/wall emitters)
-    if ripple_due(s, S_WAKE_T, 0.05) {
+    if ripple_due(s, S_WAKE_T, 0.10) {
         s[S_WAKE_T] = s[S_T]
         let speed: f32 = std.f32.sqrt(out_vx * out_vx + out_vy * out_vy)
-        ripple_emit(mut rp, mut s, out_bx, out_by, 0.18 + speed * 0.00025)
+        ripple_emit(mut rp, mut s, out_bx, out_by, 0.10 + speed * 0.00008)
     }
 
     // rain: a drop ring here and there (weather-driven, from the rain clock)

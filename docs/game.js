@@ -98,7 +98,7 @@ uniform vec2  u_cur;      // riptide direction
 uniform vec4  u_rip[${RIP_MAX}];   // x, y, birth, strength
 
 const float RING_SPEED = 300.0;   // world units / s
-const float RING_LIFE  = 0.85;    // seconds before a ring is gone
+const float RING_LIFE  = 0.60;    // seconds before a ring is gone
 const float RING_FREQ  = 0.085;   // crest spacing
 
 // Slow ambient chop — small, court-sized, never a swell.
@@ -131,7 +131,7 @@ void main() {
     float radius = age * RING_SPEED;
     float q = dist - radius;
     if (abs(q) > 90.0) continue;
-    float env = s.w * exp(-age * 5.5);
+    float env = s.w * exp(-age * 7.0);
     float w = 14.0 + age * 26.0;
     float g = exp(-(q * q) / (w * w));
     // slope of a crest/trough pair travelling outward
@@ -213,7 +213,7 @@ function drawWater() {
   if (!gl || !glProg) return;
   gl.viewport(0, 0, glCanvas.width, glCanvas.height);
   gl.useProgram(glProg);
-  gl.uniform1f(glTimeLoc, time);
+  gl.uniform1f(glTimeLoc, st ? st[K.T] : time);
   gl.uniform1f(glWxLoc, st ? st[K.WX] : 0);
   gl.uniform2f(glCurLoc, st ? st[K.CUR_X] : 0, st ? st[K.CUR_Y] : 0);
   if (rp) ripUniform.set(rp.subarray(0, RIP_MAX * 4)); else ripUniform.fill(0);
@@ -238,6 +238,7 @@ async function boot() {
 
   wasm.pg_init(statePtr, 64, (Math.random() * 0xffffffff) >>> 0);
   wasm.pg_ripple_clear(ripPtr, ripLen, statePtr, 64);
+  fastForward();
   try { initGL(); } catch (e) { console.warn("water shader failed:", e); gl = null; glProg = null; }
   seedGlints();
 
@@ -699,8 +700,24 @@ function draw(dt) {
   }
 }
 
-const AUTO = new URLSearchParams(location.search).has("auto");
-if (AUTO) window.__auto = true;
+const QS = new URLSearchParams(location.search);
+if (QS.has("auto")) window.__auto = true;
+// ?t=SECONDS fast-forwards the sim once at boot so a screenshot can land
+// mid-rally without burning real time on a software renderer.
+function fastForward() {
+  const target = parseFloat(QS.get("t")) || 0;
+  if (!target) return;
+  const steps = Math.min(4000, Math.round(target * 60));
+  for (let i = 0; i < steps; i++) {
+    const p = st[K.PHASE];
+    let act = 0;
+    if (p === PH_TITLE || p === PH_OVER) act = 1;
+    else if (p === PH_CHOICE) act = 2 + ((Math.random() * 3) | 0);
+    const dy = st[K.BALL_Y] - st[K.PLY_Y];
+    const inp = Math.max(-1, Math.min(1, dy / 40));
+    wasm.pg_tick(statePtr, 64, ripPtr, ripLen, 1 / 60, inp, act);
+  }
+}
 
 boot().catch((err) => {
   const el = document.getElementById("loading");
