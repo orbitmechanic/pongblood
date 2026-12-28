@@ -15,9 +15,17 @@ state array the wasm exposes and draws it with Canvas 2D.
 ## What it does
 
 - **Underwater arena** — 1280×720, depth-cued, sediment, light shafts, fish.
+- **Tropical water** — a sandy bed under a turquoise surface, with a shore
+  break rolling toward the beach and knee-high crests that shove the ball off
+  its line (see `src/waves.blood`).
+- **Surf and spray** — the paddles plough a wake and throw droplets as they
+  move; a paddle hit, wall bounce or ball wake emits a ripple source the GPU
+  shader evaluates as an expanding, decaying ring.
 - **Weather** — five systems roll in and out every 9–20 s: acid rain,
   thunderstorm, riptide, abyssal fog, maelstrom. They push the ball and your
   paddle around unless you've bought the upgrades that resist them.
+- **Sea life** — fish and manta rays drift across the arena, drawn under the
+  surface.
 - **Roguelike run** — 3 lives, gain depth on every point you take, then pick
   1 of 3 mutations from a pool of 10.
 - **Upgrades** — Fin Drive, Tide Stretch, Lead Core, Sea Anchor, Ward Shell,
@@ -56,6 +64,8 @@ src/            the Blood simulation
   layout.blood    arena constants + the flat state slot map
   util.blood      clamp, xorshift rng packed into an f32 slot
   weather.blood   weather roll + per-body forces
+  waves.blood     the shore-break wave train (height, slope, force)
+  ripples.blood   ripple source ring buffer (x, y, birth, strength, nx, ny)
   upgrades.blood  the 10 mutations and the stats they drive
   ai.blood        the adaptive rival (prediction, aim error, skill drift)
   game.blood      the tick loop: phases, paddle/ball physics, scoring
