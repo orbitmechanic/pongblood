@@ -103,20 +103,20 @@ const float RING_FREQ  = 0.085;   // crest spacing
 
 // Slow ambient chop — small, court-sized, never a swell.
 float baseNoise(vec2 p, float t) {
+  // low-amplitude, irregular: a weak chop, not a pattern
   float n = 0.0;
-  n += sin(p.x * 0.0105 + t * 0.55) * 0.50;
-  n += sin(p.y * 0.0131 - t * 0.42 + 1.7) * 0.50;
-  n += sin((p.x + p.y) * 0.0083 + t * 0.34 + 0.6) * 0.40;
-  n += sin((p.x - p.y) * 0.0151 - t * 0.61) * 0.22;
-  n += sin(p.x * 0.041 + t * 1.1) * 0.08;
+  n += sin(p.x * 0.021 + p.y * 0.013 + t * 0.9) * 0.30;
+  n += sin(p.x * 0.008 - p.y * 0.024 - t * 0.7 + 1.7) * 0.30;
+  n += sin(p.x * 0.045 + p.y * 0.031 + t * 1.3 + 0.6) * 0.14;
+  n += sin(p.x * 0.090 - p.y * 0.058 - t * 1.9) * 0.07;
   return n;
 }
 
 void main() {
   vec2 p = vec2(gl_FragCoord.x / u_res.x, 1.0 - gl_FragCoord.y / u_res.y) * u_res;
 
-  float baseAmp = (u_wx > 2.5 && u_wx < 3.5) ? 0.85 : 0.55;
-  float e = 9.0;
+  float baseAmp = (u_wx > 2.5 && u_wx < 3.5) ? 0.35 : 0.22;
+  float e = 7.0;
   float nx = (baseNoise(p + vec2(e, 0.0), u_time) - baseNoise(p - vec2(e, 0.0), u_time)) * baseAmp;
   float ny = (baseNoise(p + vec2(0.0, e), u_time) - baseNoise(p - vec2(0.0, e), u_time)) * baseAmp;
 
@@ -130,17 +130,19 @@ void main() {
     float dist = length(d) + 0.0001;
     float radius = age * RING_SPEED;
     float q = dist - radius;
-    if (abs(q) > 120.0) continue;
-    float env = s.w * exp(-age * 4.2);
-    float w = 26.0 + age * 40.0;
+    if (abs(q) > 90.0) continue;
+    float env = s.w * exp(-age * 5.5);
+    float w = 14.0 + age * 26.0;
     float g = exp(-(q * q) / (w * w));
     // slope of a crest/trough pair travelling outward
     float dh = env * g * (-2.0 * q / (w * w) * cos(q * RING_FREQ) - RING_FREQ * sin(q * RING_FREQ));
     vec2 dir = d / dist;
-    nx += dir.x * dh * 26.0;
-    ny += dir.y * dh * 26.0;
+    nx += dir.x * dh * 34.0;
+    ny += dir.y * dh * 34.0;
   }
 
+  nx = clamp(nx, -2.2, 2.2);
+  ny = clamp(ny, -2.2, 2.2);
   vec3 n = normalize(vec3(-nx, -ny, 1.0));
 
   // key light low and to the upper left
@@ -423,12 +425,14 @@ function drawWeather(t, wx) {
     ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
     ctx.restore();
   } else if (wx === 5) {
+    // maelstrom: a few broken arcs only — the water itself carries the motion
     ctx.save();
-    ctx.translate(W / 2, H / 2); ctx.rotate(t * 1.1);
-    for (let r = 0; r < 5; r++) {
-      ctx.strokeStyle = `rgba(255,120,220,${0.12 - r * 0.02})`;
-      ctx.lineWidth = 3 + r * 2;
-      ctx.beginPath(); ctx.arc(0, 0, 90 + r * 70, 0, 4.2); ctx.stroke();
+    ctx.translate(W / 2, H / 2); ctx.rotate(t * 0.8);
+    for (let r = 0; r < 4; r++) {
+      const st0 = r * 1.3 + t * 0.6;
+      ctx.strokeStyle = `rgba(255,140,225,${0.07 - r * 0.012})`;
+      ctx.lineWidth = 2.5 + r * 2;
+      ctx.beginPath(); ctx.arc(0, 0, 120 + r * 88, st0, st0 + 1.5); ctx.stroke();
     }
     ctx.restore();
   }
