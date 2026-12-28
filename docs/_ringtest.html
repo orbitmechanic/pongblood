@@ -1,0 +1,114 @@
+<!doctype html><meta charset=utf-8>
+<body style=margin:0;background:#000>
+<canvas id=gl width=1280 height=720 style="width:1280px;height:720px;display:block"></canvas>
+<script>
+const VS = `#version 300 es
+in vec2 a_pos;
+void main() { gl_Position = vec4(a_pos, 0.0, 1.0); }
+`;
+
+const FS = `#version 300 es
+precision highp float;
+out vec4 outColor;
+
+uniform vec2  u_res;      // arena size in world units (1280,720)
+uniform float u_time;
+uniform float u_wx;       // weather id
+uniform vec2  u_cur;      // riptide direction
+uniform vec4  u_rip[32];   // x, y, birth, strength
+
+const float RING_SPEED = 300.0;   // world units / s
+const float RING_LIFE  = 0.60;    // seconds before a ring is gone
+const float RING_FREQ  = 0.085;   // crest spacing
+
+// Slow ambient chop — small, court-sized, never a swell.
+float baseNoise(vec2 p, float t) {
+  // low-amplitude, irregular: a weak chop, not a pattern
+  float n = 0.0;
+  n += sin(p.x * 0.021 + p.y * 0.013 + t * 0.9) * 0.30;
+  n += sin(p.x * 0.008 - p.y * 0.024 - t * 0.7 + 1.7) * 0.30;
+  n += sin(p.x * 0.045 + p.y * 0.031 + t * 1.3 + 0.6) * 0.14;
+  n += sin(p.x * 0.090 - p.y * 0.058 - t * 1.9) * 0.07;
+  return n;
+}
+
+void main() {
+  vec2 p = vec2(gl_FragCoord.x / u_res.x, 1.0 - gl_FragCoord.y / u_res.y) * u_res;
+
+  float baseAmp = (u_wx > 2.5 && u_wx < 3.5) ? 0.35 : 0.22;
+  float e = 7.0;
+  float nx = (baseNoise(p + vec2(e, 0.0), u_time) - baseNoise(p - vec2(e, 0.0), u_time)) * baseAmp;
+  float ny = (baseNoise(p + vec2(0.0, e), u_time) - baseNoise(p - vec2(0.0, e), u_time)) * baseAmp;
+
+  // analytic ripple rings from the Blood simulation's source buffer
+  for (int i = 0; i < 32; i++) {
+    vec4 s = u_rip[i];
+    if (s.w <= 0.0) continue;
+    float age = u_time - s.z;
+    if (age < 0.0 || age > RING_LIFE) continue;
+    vec2 d = p - s.xy;
+    float dist = length(d) + 0.0001;
+    float radius = age * RING_SPEED;
+    float q = dist - radius;
+    if (abs(q) > 90.0) continue;
+    float env = s.w * exp(-age * 7.0);
+    float w = 14.0 + age * 26.0;
+    float g = exp(-(q * q) / (w * w));
+    // slope of a crest/trough pair travelling outward
+    float dh = env * g * (-2.0 * q / (w * w) * cos(q * RING_FREQ) - RING_FREQ * sin(q * RING_FREQ));
+    vec2 dir = d / dist;
+    nx += dir.x * dh * 34.0;
+    ny += dir.y * dh * 34.0;
+  }
+
+  nx = clamp(nx, -2.2, 2.2);
+  ny = clamp(ny, -2.2, 2.2);
+  vec3 n = normalize(vec3(-nx, -ny, 1.0));
+
+  // key light low and to the upper left
+  vec3 L = normalize(vec3(-0.52, -0.62, 0.58));
+  float diff = max(dot(n, L), 0.0);
+
+  // tight specular
+  vec3 Hh = normalize(L + vec3(0.0, 0.0, 1.0));
+  float spec = pow(max(dot(n, Hh), 0.0), 36.0) * 1.15;
+
+  // water colour: deep troughs → teal → cyan crest
+  float lum = diff * diff;
+  vec3 deep  = vec3(0.006, 0.050, 0.098);
+  vec3 mid   = vec3(0.028, 0.235, 0.360);
+  vec3 crest = vec3(0.300, 0.680, 0.760);
+  vec3 col = mix(deep, mid, smoothstep(0.0, 0.75, lum));
+  col = mix(col, crest, smoothstep(0.55, 1.0, lum) * 0.85);
+
+  // foam where the surface breaks (steep gradient)
+  float steep = clamp((abs(nx) + abs(ny)) * 0.55, 0.0, 1.0);
+  col = mix(col, vec3(0.86, 0.95, 0.98), pow(steep, 1.6) * 0.55);
+
+  col += vec3(1.0, 0.98, 0.92) * spec;
+
+  // faint horizon light so the top of the arena reads as further away
+  col += vec3(0.02, 0.05, 0.07) * smoothstep(0.55, 0.0, p.y / u_res.y);
+
+  outColor = vec4(col, 1.0);
+}
+`;
+
+
+const glc=document.getElementById('gl');
+const gl=glc.getContext('webgl2');
+const mk=(t,s)=>{const sh=gl.createShader(t);gl.shaderSource(sh,s);gl.compileShader(sh);if(!gl.getShaderParameter(sh,gl.COMPILE_STATUS)){document.body.innerHTML='<pre>'+gl.getShaderInfoLog(sh)+'</pre>';throw new Error(gl.getShaderInfoLog(sh));}return sh;};
+const p=gl.createProgram();gl.attachShader(p,mk(gl.VERTEX_SHADER,VS));gl.attachShader(p,mk(gl.FRAGMENT_SHADER,FS));gl.linkProgram(p);gl.useProgram(p);
+const b=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,b);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),gl.STATIC_DRAW);
+const loc=gl.getAttribLocation(p,'a_pos');gl.enableVertexAttribArray(loc);gl.vertexAttribPointer(loc,2,gl.FLOAT,false,0,0);
+gl.uniform2f(gl.getUniformLocation(p,'u_res'),1280,720);
+const T=1.0;
+gl.uniform1f(gl.getUniformLocation(p,'u_time'),T);
+gl.uniform1f(gl.getUniformLocation(p,'u_wx'),0);
+gl.uniform2f(gl.getUniformLocation(p,'u_cur'),0,0);
+const r=new Float32Array(32*4);
+r.set([640,16,T-0.30,1.6], 0);     // right at the top wall
+r.set([640,704,T-0.30,1.6], 4);    // right at the bottom wall
+gl.uniform4fv(gl.getUniformLocation(p,'u_rip'), r);
+gl.viewport(0,0,1280,720);gl.drawArrays(gl.TRIANGLES,0,3);
+</script>

@@ -1,0 +1,43 @@
+namespace pong;
+
+// A shore break rolls in from the top of the arena toward the bottom (the beach
+// side). The crest line is a single analytic function shared with the renderer,
+// so what the player sees is exactly what pushes the ball.
+//
+//   phase = (y - WAVE_SPEED * t) / WAVE_LEN      (fraction of a wavelength)
+//   height = sin(2*pi*phase)                     (crest at phase = 0.25)
+
+pub const WAVE_SPEED: f32 = 96.0    // world units / s, travelling +y
+pub const WAVE_LEN: f32 = 300.0     // world units between crests
+pub const WAVE_AMP: f32 = 1.0       // relative
+
+// Signed height at a point, -1..1. Crest when 1.
+pub fn wave_height(s: [f32], y: f32) -> f32 {
+    let phase: f32 = (y - WAVE_SPEED * s[S_T]) / WAVE_LEN
+    std.f32.sin(phase * 6.28318)
+}
+
+// The slope of the surface at y (du/dy). The ball is pushed down the slope:
+// a crest that is just behind the ball (negative slope) pushes it forward.
+pub fn wave_slope(s: [f32], y: f32) -> f32 {
+    let phase: f32 = (y - WAVE_SPEED * s[S_T]) / WAVE_LEN
+    std.f32.cos(phase * 6.28318) * (6.28318 / WAVE_LEN)
+}
+
+// Is this point on or just behind a crest? Used to fire foam rings.
+pub fn wave_is_crest(s: [f32], y: f32) -> bool {
+    wave_height(s, y) > 0.86
+}
+
+// Extra vertical acceleration (units / s) from the wave train. A breaking wave
+// is steeper on its face than on its back, so the slope is squared on the way
+// toward the shore — this is what makes the ball's path feel shoved, not
+// smoothly curved.
+pub fn wave_force(s: [f32], y: f32) -> f32 {
+    let sl: f32 = wave_slope(s, y)
+    let dir: f32 = if sl > 0.0 { 1.0 } else { -1.0 }
+    let u: f32 = wave_height(s, y)
+    // knee-high: a crest only pushes hard near the top of its face
+    let push: f32 = 210.0 * dir * (std.f32.abs(sl) * 300.0) * (0.45 + 0.55 * u * u)
+    push
+}

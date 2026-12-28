@@ -48,6 +48,9 @@ let lastHit = 0, shake = 0, flash = 0, lightning = 0;
 let trail = [];
 let sparks = [];
 let glints = [];
+let fish = [];      // small tropical fish, aimless drift
+let mantas = [];    // manta rays gliding under the surface
+let seaT = 0;       // independent ambient clock for the sea life
 let time = 0;
 let audio = null;
 
@@ -92,18 +95,21 @@ precision highp float;
 out vec4 outColor;
 
 uniform vec2  u_res;      // arena size in world units (1280,720)
-uniform float u_time;
+uniform float u_time;     // sim time
 uniform float u_wx;       // weather id
 uniform vec2  u_cur;      // riptide direction
-uniform vec4  u_rip[${RIP_MAX}];   // x, y, birth, strength
+uniform vec4  u_rip[${RIP_MAX}];    // x, y, birth, strength
+uniform vec2  u_ripdir[${RIP_MAX}]; // direction normal (0,0 = unobstructed)
 
-const float RING_SPEED = 300.0;   // world units / s
-const float RING_LIFE  = 0.60;    // seconds before a ring is gone
-const float RING_FREQ  = 0.085;   // crest spacing
+const float RING_SPEED = 300.0;
+const float RING_LIFE  = 0.60;
+const float RING_FREQ  = 0.085;
 
-// Slow ambient chop — small, court-sized, never a swell.
+// the shore break — must match src/waves.blood
+const float WAVE_SPEED = 96.0;
+const float WAVE_LEN   = 300.0;
+
 float baseNoise(vec2 p, float t) {
-  // low-amplitude, irregular: a weak chop, not a pattern
   float n = 0.0;
   n += sin(p.x * 0.021 + p.y * 0.013 + t * 0.9) * 0.30;
   n += sin(p.x * 0.008 - p.y * 0.024 - t * 0.7 + 1.7) * 0.30;
@@ -112,21 +118,50 @@ float baseNoise(vec2 p, float t) {
   return n;
 }
 
+// Shallow sun-caustic network that wobbles over the sand.
+float caustic(vec2 p, float t) {
+  float c = 0.0;
+  c += sin(p.x * 0.031 + sin(p.y * 0.021 + t * 0.9) * 2.3);
+  c += sin(p.y * 0.027 + sin(p.x * 0.019 - t * 0.7) * 2.1);
+  c += sin((p.x + p.y) * 0.023 + sin(p.x * 0.013 + t * 0.5) * 1.7);
+  return pow(clamp(1.0 - abs(c) * 0.62, 0.0, 1.0), 4.0);
+}
+
 void main() {
   vec2 p = vec2(gl_FragCoord.x / u_res.x, 1.0 - gl_FragCoord.y / u_res.y) * u_res;
 
+  // ── the sand bed under the water ───────────────────────────────────────────
+  float blotch = sin(p.x * 0.0071 + 1.3) * sin(p.y * 0.0092 - 0.7);
+  blotch += 0.5 * sin(p.x * 0.023 + p.y * 0.017);
+  vec3 sand = mix(vec3(0.84, 0.66, 0.36), vec3(0.58, 0.42, 0.22), clamp(0.5 + 0.5 * blotch, 0.0, 1.0));
+  sand += vec3(0.09, 0.08, 0.05) * caustic(p, u_time);
+  // pebbly grain
+  sand += vec3(0.05) * sin(p.x * 0.91 + p.y * 0.77) * sin(p.x * 0.53 - p.y * 0.61);
+
+  // ── the shore break: knee-high crests rolling toward the beach (bottom) ────
+  float bend = sin(p.x * 0.0041 + u_time * 0.30) * 0.20 + sin(p.x * 0.0091 - u_time * 0.22) * 0.08;
+  float wphase = (p.y - WAVE_SPEED * u_time) / WAVE_LEN + bend;
+  float wH = sin(wphase * 6.28318);                        // -1..1, crest at 1
+  float wSlope = cos(wphase * 6.28318) * (6.28318 / WAVE_LEN);
+
+  // ── surface normal: wave face + light chop + analytic rings ────────────────
   float baseAmp = (u_wx > 2.5 && u_wx < 3.5) ? 0.35 : 0.22;
   float e = 7.0;
   float nx = (baseNoise(p + vec2(e, 0.0), u_time) - baseNoise(p - vec2(e, 0.0), u_time)) * baseAmp;
   float ny = (baseNoise(p + vec2(0.0, e), u_time) - baseNoise(p - vec2(0.0, e), u_time)) * baseAmp;
 
-  // analytic ripple rings from the Blood simulation's source buffer
+  // the wave face tilts the surface
+  ny += wSlope * 6.0;
+
   for (int i = 0; i < ${RIP_MAX}; i++) {
     vec4 s = u_rip[i];
     if (s.w <= 0.0) continue;
     float age = u_time - s.z;
     if (age < 0.0 || age > RING_LIFE) continue;
     vec2 d = p - s.xy;
+    // a ripple thrown against a wall only spreads into the arena
+    vec2 nd = u_ripdir[i];
+    if (dot(nd, nd) > 0.001 && dot(d, nd) < 0.0) continue;
     float dist = length(d) + 0.0001;
     float radius = age * RING_SPEED;
     float q = dist - radius;
@@ -134,47 +169,61 @@ void main() {
     float env = s.w * exp(-age * 7.0);
     float w = 14.0 + age * 26.0;
     float g = exp(-(q * q) / (w * w));
-    // slope of a crest/trough pair travelling outward
     float dh = env * g * (-2.0 * q / (w * w) * cos(q * RING_FREQ) - RING_FREQ * sin(q * RING_FREQ));
     vec2 dir = d / dist;
-    nx += dir.x * dh * 34.0;
-    ny += dir.y * dh * 34.0;
+    nx += dir.x * dh * 9.0;
+    ny += dir.y * dh * 9.0;
   }
 
   nx = clamp(nx, -2.2, 2.2);
-  ny = clamp(ny, -2.2, 2.2);
+  ny = clamp(ny, -2.4, 2.4);
   vec3 n = normalize(vec3(-nx, -ny, 1.0));
 
-  // key light low and to the upper left
-  vec3 L = normalize(vec3(-0.52, -0.62, 0.58));
+  // tropical noon sun, high and to the upper left
+  vec3 L = normalize(vec3(-0.42, -0.52, 0.74));
   float diff = max(dot(n, L), 0.0);
-
-  // tight specular
   vec3 Hh = normalize(L + vec3(0.0, 0.0, 1.0));
-  float spec = pow(max(dot(n, Hh), 0.0), 36.0) * 1.15;
+  float spec = pow(max(dot(n, Hh), 0.0), 42.0) * 1.0;
 
-  // water colour: deep troughs → teal → cyan crest
+  // ── water body over the sand ───────────────────────────────────────────────
   float lum = diff * diff;
-  vec3 deep  = vec3(0.006, 0.050, 0.098);
-  vec3 mid   = vec3(0.028, 0.235, 0.360);
-  vec3 crest = vec3(0.300, 0.680, 0.760);
-  vec3 col = mix(deep, mid, smoothstep(0.0, 0.75, lum));
-  col = mix(col, crest, smoothstep(0.55, 1.0, lum) * 0.85);
+  vec3 shallow = vec3(0.07, 0.56, 0.62);
+  vec3 deepw   = vec3(0.02, 0.30, 0.47);
+  vec3 wc = mix(deepw, shallow, smoothstep(0.0, 0.85, lum));
 
-  // foam where the surface breaks (steep gradient)
-  float steep = clamp((abs(nx) + abs(ny)) * 0.55, 0.0, 1.0);
-  col = mix(col, vec3(0.86, 0.95, 0.98), pow(steep, 1.6) * 0.55);
+  // shallower (more sand shows) toward the beach at the bottom
+  float depth = mix(0.88, 0.30, smoothstep(0.15, 0.95, p.y / u_res.y));
+  vec3 col = mix(sand, wc, depth * (0.78 + 0.22 * smoothstep(0.0, 1.0, lum)));
 
-  col += vec3(1.0, 0.98, 0.92) * spec;
+  // the wave face catches sunlight; its back sits in shade
 
-  // faint horizon light so the top of the arena reads as further away
-  col += vec3(0.02, 0.05, 0.07) * smoothstep(0.55, 0.0, p.y / u_res.y);
+
+  // whitecap: a continuous thin crest line with broken foam riding on it
+  float crestMask = smoothstep(0.955, 1.0, wH);
+  float breakUp = 0.5 + 0.5 * sin(p.x * 0.045 + u_time * 1.8) * sin(p.x * 0.0131 - u_time * 0.6 + 1.3);
+  breakUp = pow(clamp(breakUp, 0.0, 1.0), 1.4);
+  float foam = crestMask * (0.30 + 0.70 * breakUp);
+  col = mix(col, vec3(0.98, 1.0, 1.0), clamp(foam * 0.80, 0.0, 0.65));
+
+  // the trough just behind the crest sits in shade
+  float trough = smoothstep(-0.9, -0.25, wH) * (1.0 - smoothstep(-0.25, 0.3, wH));
+  col *= 1.0 - 0.16 * trough;
+
+  // foam where rings break steeply
+  float steep = clamp((abs(nx) + abs(ny)) * 0.26, 0.0, 1.0);
+  col = mix(col, vec3(0.95, 1.0, 1.0), pow(steep, 2.0) * 0.22);
+
+  // sun glint
+  col += vec3(1.0, 0.99, 0.93) * spec;
+
+  // a hint of atmosphere
+  col += vec3(0.02, 0.06, 0.05) * smoothstep(0.6, 0.0, p.y / u_res.y);
 
   outColor = vec4(col, 1.0);
 }
 `;
 
-let gl = null, glProg = null, glRipLoc = null, glTimeLoc = null, glWxLoc = null, glCurLoc = null;
+let gl = null, glProg = null, glRipLoc = null, glRipDirLoc = null, glTimeLoc = null, glWxLoc = null, glCurLoc = null;
 
 function initGL() {
   gl = glCanvas.getContext("webgl2", { antialias: false, alpha: false, powerPreference: "high-performance" });
@@ -203,11 +252,29 @@ function initGL() {
   glWxLoc = gl.getUniformLocation(glProg, "u_wx");
   glCurLoc = gl.getUniformLocation(glProg, "u_cur");
   glRipLoc = gl.getUniformLocation(glProg, "u_rip");
+  glRipDirLoc = gl.getUniformLocation(glProg, "u_ripdir");
   gl.uniform2f(gl.getUniformLocation(glProg, "u_res"), W, H);
   return true;
 }
 
 const ripUniform = new Float32Array(RIP_MAX * 4);
+const ripDirUniform = new Float32Array(RIP_MAX * 2);
+
+// The Blood ring buffer is 6 floats per source: x, y, birth, strength, nx, ny.
+function packRipples() {
+  ripUniform.fill(0);
+  ripDirUniform.fill(0);
+  if (!rp) return;
+  for (let i = 0; i < RIP_MAX; i++) {
+    const b = i * 6;
+    ripUniform[i * 4] = rp[b];
+    ripUniform[i * 4 + 1] = rp[b + 1];
+    ripUniform[i * 4 + 2] = rp[b + 2];
+    ripUniform[i * 4 + 3] = rp[b + 3];
+    ripDirUniform[i * 2] = rp[b + 4];
+    ripDirUniform[i * 2 + 1] = rp[b + 5];
+  }
+}
 
 function drawWater() {
   if (!gl || !glProg) return;
@@ -216,8 +283,9 @@ function drawWater() {
   gl.uniform1f(glTimeLoc, st ? st[K.T] : time);
   gl.uniform1f(glWxLoc, st ? st[K.WX] : 0);
   gl.uniform2f(glCurLoc, st ? st[K.CUR_X] : 0, st ? st[K.CUR_Y] : 0);
-  if (rp) ripUniform.set(rp.subarray(0, RIP_MAX * 4)); else ripUniform.fill(0);
+  packRipples();
   gl.uniform4fv(glRipLoc, ripUniform);
+  gl.uniform2fv(glRipDirLoc, ripDirUniform);
   gl.drawArrays(gl.TRIANGLES, 0, 3);
 }
 
@@ -241,10 +309,46 @@ async function boot() {
   fastForward();
   try { initGL(); } catch (e) { console.warn("water shader failed:", e); gl = null; glProg = null; }
   seedGlints();
+  seedSeaLife();
 
   const lo = document.getElementById("loading");
   if (location.search.includes("shot")) lo.remove(); else { lo.classList.add("hide"); setTimeout(() => lo.remove(), 900); }
   requestAnimationFrame(loop);
+}
+
+function seedSeaLife() {
+  for (let i = 0; i < 14; i++) fish.push(newFish(true));
+  for (let i = 0; i < 3; i++) mantas.push(newManta(true));
+}
+
+function newFish(any) {
+  const dir = Math.random() < 0.5 ? 1 : -1;
+  return {
+    x: any ? rnd(0, W) : (dir > 0 ? -40 : W + 40),
+    y: rnd(60, H - 60),
+    vx: dir * rnd(22, 58),
+    vy: 0,
+    s: rnd(0.55, 1.3),
+    ph: rnd(0, 6.28),
+    hue: rnd(24, 52),          // warm tropical: yellows/oranges
+    hue2: rnd(150, 190),       // plus cyan tangs
+    kind: Math.random() < 0.5 ? 0 : 1,
+    wig: rnd(5, 11),
+  };
+}
+
+function newManta(any) {
+  const dir = Math.random() < 0.5 ? 1 : -1;
+  return {
+    x: any ? rnd(0, W) : (dir > 0 ? -160 : W + 160),
+    y: rnd(120, H - 140),
+    vx: dir * rnd(14, 26),
+    vy: rnd(-6, 6),
+    s: rnd(0.65, 1.15),
+    ph: rnd(0, 6.28),
+    flap: rnd(0.7, 1.3),
+    bank: rnd(-0.15, 0.15),
+  };
 }
 
 function seedGlints() {
@@ -355,7 +459,38 @@ function burst(x, y, color, n = 18) {
   }
 }
 
+// Throw a small fan of droplets in a direction (dx, dy) from a point.
+function spray(x, y, dx, dy, n, spread) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.atan2(dy, dx) + (Math.random() - 0.5) * spread;
+    const sp = rnd(70, 330);
+    sparks.push({
+      x, y,
+      vx: Math.cos(a) * sp + dx * rnd(10, 60),
+      vy: Math.sin(a) * sp + dy * rnd(10, 60),
+      life: rnd(0.14, 0.34), max: 0.34,
+      color: "rgba(255,255,255,0.9)", size: rnd(1.2, 3.2), spray: true,
+    });
+  }
+}
+
 function updateParticles(dt) {
+  // paddle motion throws surf: shells of droplets ahead of the leading edge
+  if (st && st[K.PHASE] === PH_PLAY) {
+    const pvy = st[K.PLY_VY];
+    if (Math.abs(pvy) > 110 && Math.random() < 0.55) {
+      const sgn = pvy > 0 ? 1 : -1;
+      spray(PAD_X + PAD_HW + 3, st[K.PLY_Y] + sgn * st[K.PLY_H] * 0.40, 0.35 * Math.sign(pvy), sgn, 2, 1.5);
+      spray(PAD_X + PAD_HW + 1, st[K.PLY_Y] - sgn * st[K.PLY_H] * 0.15, 0.2 * Math.sign(pvy), -sgn * 0.4, 1, 1.3);
+      spray(PAD_X - 7, st[K.PLY_Y], -0.5, -sgn * 0.5, 1, 1.2);
+    }
+    const avy = st[K.AI_VY];
+    if (Math.abs(avy) > 110 && Math.random() < 0.45) {
+      const sgn2 = avy > 0 ? 1 : -1;
+      spray(AI_X - PAD_HW - 3, st[K.AI_Y] + sgn2 * st[K.AI_H] * 0.40, -0.35 * Math.sign(avy), sgn2, 2, 1.5);
+      spray(AI_X - PAD_HW - 1, st[K.AI_Y] - sgn2 * st[K.AI_H] * 0.15, -0.2 * Math.sign(avy), -sgn2 * 0.4, 1, 1.3);
+    }
+  }
   for (const g of glints) {
     g.ph += dt * g.sp;
     if (g.ph > 6.28) { g.ph -= 6.28; g.x = rnd(0, W); g.y = rnd(0, H); }
@@ -365,6 +500,27 @@ function updateParticles(dt) {
     s.x += s.vx * dt; s.y += s.vy * dt; s.vx *= 0.96; s.vy *= 0.96; s.life -= dt;
     if (s.life <= 0) sparks.splice(i, 1);
   }
+  // ── sea life: aimless wandering, slow vertical drift, full-width wrap ──
+  seaT += dt;
+  for (const f of fish) {
+    f.ph += dt * f.wig;
+    f.x += f.vx * dt;
+    f.y += Math.sin(seaT * 0.5 + f.ph * 0.35) * 16 * dt;
+    if (f.y < 40) f.y = 40; if (f.y > H - 40) f.y = H - 40;
+    if (f.vx > 0 && f.x > W + 50) Object.assign(f, newFish(false));
+    if (f.vx < 0 && f.x < -50) { Object.assign(f, newFish(false)); f.x = W + 45; f.vx = -Math.abs(f.vx); }
+  }
+  for (const m of mantas) {
+    m.ph += dt * m.flap;
+    m.x += m.vx * dt;
+    m.y += Math.sin(seaT * 0.22 + m.ph * 0.25) * 10 * dt + m.vy * dt;
+    // bank gently against the drift
+    m.bank = Math.cos(seaT * 0.22 + m.ph * 0.25) * 0.10;
+    if (m.y < 120) m.y = 120; if (m.y > H - 130) m.y = H - 130;
+    if (m.vx > 0 && m.x > W + 190) Object.assign(m, newManta(false));
+    if (m.vx < 0 && m.x < -190) { Object.assign(m, newManta(false)); m.x = W + 185; m.vx = -Math.abs(m.vx); }
+  }
+
   if (st[K.PHASE] === PH_PLAY) trail.push({ x: st[K.BALL_X], y: st[K.BALL_Y], life: 0.42 });
   for (let i = trail.length - 1; i >= 0; i--) { trail[i].life -= dt; if (trail[i].life <= 0) trail.splice(i, 1); }
   shake = Math.max(0, shake - dt * 26);
@@ -439,11 +595,87 @@ function drawWeather(t, wx) {
   }
 }
 
+// ── sea life: soft, seen *through* the water (drawn on the 2D layer over the shader) ──
+function drawSeaLife() {
+  ctx.save();
+  // fish
+  for (const f of fish) {
+    const wig = Math.sin(f.ph);
+    ctx.save();
+    ctx.translate(f.x, f.y);
+    ctx.scale(f.vx >= 0 ? f.s : -f.s, f.s);
+    ctx.globalAlpha = 0.42;
+    if (f.kind === 0) {
+      // slender tang body + tail
+      ctx.fillStyle = `hsl(${f.hue2},70%,52%)`;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, 16, 7, 0, 0, 6.2832);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.moveTo(-14, 0); ctx.lineTo(-25, -6 + wig * 1.6); ctx.lineTo(-25, 6 + wig * 1.6);
+      ctx.closePath(); ctx.fill();
+      // dorsal stripe
+      ctx.fillStyle = "rgba(255,255,255,0.30)";
+      ctx.beginPath(); ctx.ellipse(2, -1, 9, 2.2, 0, 0, 6.2832); ctx.fill();
+    } else {
+      // round orange clown-ish fish
+      ctx.fillStyle = `hsl(${f.hue},85%,56%)`;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, 12, 9.5, 0, 0, 6.2832);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.moveTo(-11, 0); ctx.lineTo(-20, -7 + wig * 1.4); ctx.lineTo(-20, 7 + wig * 1.4);
+      ctx.closePath(); ctx.fill();
+      // white bands
+      ctx.fillStyle = "rgba(255,255,255,0.42)";
+      ctx.fillRect(-2, -9, 3.5, 18);
+      ctx.fillRect(6, -7, 2.5, 14);
+    }
+    ctx.restore();
+  }
+  // manta rays
+  for (const m of mantas) {
+    ctx.save();
+    ctx.translate(m.x, m.y);
+    ctx.scale(m.vx >= 0 ? m.s : -m.s, m.s);
+    ctx.rotate(m.bank);
+    ctx.globalAlpha = 0.26;
+    const wing = Math.sin(m.ph);               // flap phase
+    const spanY = 40 + wing * 5;               // wing tips rise/fall a little
+    ctx.fillStyle = "rgb(16,44,70)";
+    ctx.beginPath();
+    // diamond body: wide leading wings, tapered tail
+    ctx.moveTo(46, 0);                          // nose (forward = +x)
+    ctx.quadraticCurveTo(18, -spanY, -6, -spanY * 0.55);
+    ctx.quadraticCurveTo(-22, -8, -34, 0);
+    ctx.quadraticCurveTo(-22, 8, -6, spanY * 0.55);
+    ctx.quadraticCurveTo(18, spanY, 46, 0);
+    ctx.closePath(); ctx.fill();
+    // tail whip
+    ctx.strokeStyle = "rgba(16,44,70,0.9)"; ctx.lineWidth = 2.4;
+    ctx.beginPath(); ctx.moveTo(-34, 0);
+    ctx.quadraticCurveTo(-58, wing * 3, -78, wing * 5);
+    ctx.stroke();
+    // cephalic horns
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(44, -3); ctx.lineTo(56, -5); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(44, 3); ctx.lineTo(56, 5); ctx.stroke();
+    ctx.restore();
+  }
+  ctx.restore();
+}
+
 // ── paddles and ball ─────────────────────────────────────────────────────────
 function drawPaddle(x, y, h, hw, hue, isAI) {
   const top = y - h / 2;
+  // shadow cast on the water
   ctx.save();
-  ctx.shadowColor = hue; ctx.shadowBlur = 26;
+  ctx.fillStyle = "rgba(4,30,40,0.28)";
+  rr(x - hw + 4, top + 5, hw * 2, h, hw); ctx.fill();
+  ctx.restore();
+  ctx.save();
+  ctx.shadowColor = "rgba(3,40,55,0.9)"; ctx.shadowBlur = 10;
+  ctx.shadowOffsetY = 2;
   const g = ctx.createLinearGradient(x - hw, 0, x + hw, 0);
   g.addColorStop(0, "#ffffff"); g.addColorStop(0.45, hue); g.addColorStop(1, "rgba(255,255,255,0.9)");
   ctx.fillStyle = g;
@@ -470,8 +702,13 @@ function drawBall() {
     ctx.fillStyle = `rgba(190,245,255,${a})`;
     ctx.beginPath(); ctx.arc(p.x, p.y, r * (0.3 + 0.7 * (p.life / 0.42)), 0, 6.2832); ctx.fill();
   }
+  // soft contact shadow on the sand below, for contrast against bright water
   ctx.save();
-  ctx.shadowColor = "#8ff0ff"; ctx.shadowBlur = 32;
+  ctx.fillStyle = "rgba(4,30,40,0.30)";
+  ctx.beginPath(); ctx.arc(bx + 3, by + 4, r * 1.25, 0, 6.2832); ctx.fill();
+  ctx.restore();
+  ctx.save();
+  ctx.shadowColor = "#0b5e78"; ctx.shadowBlur = 32;
   const g = ctx.createRadialGradient(bx - r * 0.3, by - r * 0.3, 1, bx, by, r);
   g.addColorStop(0, "#ffffff"); g.addColorStop(0.5, "#b8f6ff"); g.addColorStop(1, "#2ea7c9");
   ctx.fillStyle = g;
@@ -659,6 +896,7 @@ function draw(dt) {
   if (shake > 0) ctx.translate(rnd(-shake, shake), rnd(-shake, shake));
 
   drawWeather(time, wx);
+  drawSeaLife();
 
   if (ph !== PH_TITLE && ph !== PH_CHOICE && ph !== PH_OVER) {
     ctx.save();
@@ -678,9 +916,22 @@ function draw(dt) {
     for (const s of sparks) {
       const a = Math.max(0, s.life / s.max);
       ctx.save();
-      ctx.globalAlpha = a;
-      ctx.fillStyle = s.color; ctx.shadowColor = s.color; ctx.shadowBlur = 12;
-      ctx.beginPath(); ctx.arc(s.x, s.y, s.size * a, 0, 6.2832); ctx.fill();
+      ctx.globalAlpha = a * (s.spray ? 0.85 : 1);
+      ctx.fillStyle = s.color;
+      if (s.spray) {
+        // a droplet: a tiny streak along its velocity
+        const sp = Math.hypot(s.vx, s.vy) || 1;
+        ctx.strokeStyle = "rgba(255,255,255,0.9)";
+        ctx.lineWidth = s.size * 1.5 * a;
+        ctx.lineCap = "round";
+        ctx.beginPath();
+        ctx.moveTo(s.x, s.y);
+        ctx.lineTo(s.x - (s.vx / sp) * 3.5 * a, s.y - (s.vy / sp) * 3.5 * a);
+        ctx.stroke();
+      } else {
+        ctx.shadowColor = s.color; ctx.shadowBlur = 12;
+        ctx.beginPath(); ctx.arc(s.x, s.y, s.size * a, 0, 6.2832); ctx.fill();
+      }
       ctx.restore();
     }
   }
@@ -716,6 +967,24 @@ function fastForward() {
     const dy = st[K.BALL_Y] - st[K.PLY_Y];
     const inp = Math.max(-1, Math.min(1, dy / 40));
     wasm.pg_tick(statePtr, 64, ripPtr, ripLen, 1 / 60, inp, act);
+    // let the paddle drag its spray along, so a screenshot catches it
+    const pvy = st[K.PLY_VY];
+    if (Math.abs(pvy) > 110 && Math.random() < 0.55) {
+      const sgn = pvy > 0 ? 1 : -1;
+      spray(PAD_X + PAD_HW + 3, st[K.PLY_Y] + sgn * st[K.PLY_H] * 0.40, 0.35 * Math.sign(pvy), sgn, 2, 1.5);
+      spray(PAD_X + PAD_HW + 1, st[K.PLY_Y] - sgn * st[K.PLY_H] * 0.15, 0.2 * Math.sign(pvy), -sgn * 0.4, 1, 1.3);
+      spray(PAD_X - 7, st[K.PLY_Y], -0.5, -sgn * 0.5, 1, 1.2);
+    }
+    const avy = st[K.AI_VY];
+    if (Math.abs(avy) > 110 && Math.random() < 0.45) {
+      const sgn2 = avy > 0 ? 1 : -1;
+      spray(AI_X - PAD_HW - 3, st[K.AI_Y] + sgn2 * st[K.AI_H] * 0.40, -0.35 * Math.sign(avy), sgn2, 2, 1.5);
+      spray(AI_X - PAD_HW - 1, st[K.AI_Y] - sgn2 * st[K.AI_H] * 0.15, -0.2 * Math.sign(avy), -sgn2 * 0.4, 1, 1.3);
+    }
+    // keep only what the last ~20 sim steps would have left alive
+    if (sparks.length > 60) sparks.splice(0, sparks.length - 60);
+    for (const sp of sparks) sp.life -= 1 / 60;
+    for (let k = sparks.length - 1; k >= 0; k--) if (sparks[k].life <= 0) sparks.splice(k, 1);
   }
 }
 

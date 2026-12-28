@@ -137,10 +137,14 @@ pub fn tick(mut s: [f32], mut rp: [f32], dt: f32, input: f32, action: u32) -> f3
     let py2: f32 = py + wf[1] * sus * 0.5
     s[S_PLY_Y] = clampf(py2, half, H - half)
 
-    // paddle motion leaves a wake: a small ripple every 0.07 s while it moves
-    if absf(pvy) > 40.0 && ripple_due(s, S_PAD_T, 0.07) {
+    // Paddle motion ploughs the surface: a wake ring on the paddle side, and
+    // a little surf thrown ahead of it in the direction of travel.
+    if absf(pvy) > 40.0 && ripple_due(s, S_PAD_T, 0.06) {
         s[S_PAD_T] = s[S_T]
-        ripple_emit(mut rp, mut s, PAD_X, s[S_PLY_Y], 0.25 + absf(pvy) * 0.0004)
+        let sgn: f32 = if pvy < 0.0 { -1.0 } else { 1.0 }
+        ripple_emit_dir(mut rp, mut s, PAD_X + 4.0, s[S_PLY_Y], 0.32 + absf(pvy) * 0.0005, 0.0, sgn)
+        // spray ring just ahead of the leading edge
+        ripple_emit(mut rp, mut s, PAD_X + PAD_HW + 2.0, s[S_PLY_Y] + sgn * half * 0.8, 0.55 + absf(pvy) * 0.0006)
     }
 
     // ── serve countdown ──────────────────────────────────────────────────────
@@ -172,6 +176,12 @@ pub fn tick(mut s: [f32], mut rp: [f32], dt: f32, input: f32, action: u32) -> f3
     // ── PH_PLAY ───────────────────────────────────────────────────────────────
     s[S_AI_H] = ai_paddle_h(s)
     ai_think(mut s, d)
+    // the rival ploughs the water too
+    if absf(s[S_AI_VY]) > 40.0 && ripple_due(s, S_WAKE_T, 0.07) {
+        let sgn2: f32 = if s[S_AI_VY] < 0.0 { -1.0 } else { 1.0 }
+        ripple_emit(mut rp, mut s, AI_X - 4.0, s[S_AI_Y], 0.28 + absf(s[S_AI_VY]) * 0.0004)
+        ripple_emit(mut rp, mut s, AI_X - PAD_HW - 2.0, s[S_AI_Y] + sgn2 * s[S_AI_H] * 0.45, 0.5)
+    }
 
     let bx: f32 = s[S_BALL_X]
     let by: f32 = s[S_BALL_Y]
@@ -182,8 +192,10 @@ pub fn tick(mut s: [f32], mut rp: [f32], dt: f32, input: f32, action: u32) -> f3
     // weather on the ball
     weather_force(s, bx, by, d, mut wf)
     let wscale: f32 = sus
+    // the shore break: a knee-high crest shoves the ball down its face
+    let wf_wave: f32 = wave_force(s, by) * d
     let nvx: f32 = vx + wf[0] * wscale * 1.4 + s[S_SPIN] * sin01(s[S_T]) * d
-    let nvy: f32 = vy + wf[1] * wscale * 1.4
+    let nvy: f32 = vy + wf[1] * wscale * 1.4 + wf_wave
 
     // where the ball will be at the end of this step, before collisions
     let bx2: f32 = bx + nvx * d
@@ -250,13 +262,13 @@ pub fn tick(mut s: [f32], mut rp: [f32], dt: f32, input: f32, action: u32) -> f3
         out_by = top_y
         out_vy = std.f32.abs(out_vy) * 0.98
         s[S_LAST_HIT] = 3.0
-        ripple_emit(mut rp, mut s, out_bx, 14.0, 0.9)
+        ripple_emit_dir(mut rp, mut s, out_bx, 10.0, 0.9, 0.0, 1.0)
     }
     if out_vy > 0.0 && out_by + r > H {
         out_by = bot_y
         out_vy = -std.f32.abs(out_vy) * 0.98
         s[S_LAST_HIT] = 3.0
-        ripple_emit(mut rp, mut s, out_bx, H - 14.0, 0.9)
+        ripple_emit_dir(mut rp, mut s, out_bx, H - 10.0, 0.9, 0.0, -1.0)
     }
 
     // the moving ball drags a wake: one short ripple every 0.05 s, plus splash rings
@@ -265,6 +277,11 @@ pub fn tick(mut s: [f32], mut rp: [f32], dt: f32, input: f32, action: u32) -> f3
         s[S_WAKE_T] = s[S_T]
         let speed: f32 = std.f32.sqrt(out_vx * out_vx + out_vy * out_vy)
         ripple_emit(mut rp, mut s, out_bx, out_by, 0.10 + speed * 0.00008)
+    }
+
+    // a crest passing the ball kicks a foam ring; one per crossing
+    if wave_is_crest(s, by) && !wave_is_crest(s, by - out_vy * 0.06) {
+        ripple_emit(mut rp, mut s, out_bx, out_by, 0.7)
     }
 
     // rain: a drop ring here and there (weather-driven, from the rain clock)

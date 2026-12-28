@@ -2,7 +2,7 @@ namespace pong;
 
 test "init and tick" {
     let s: [f32; 64] = [0.0; 64]
-    let fl: [f32; 128] = [0.0; 128]
+    let fl: [f32; 192] = [0.0; 192]
     pg_init(mut s, 12345)
     assert s[S_PHASE] == PH_TITLE
     assert s[S_LIVES] == 3.0
@@ -13,7 +13,7 @@ test "init and tick" {
 test "swept paddle cannot be tunnelled" {
     // ball well inside the tick step and fast: old code stepped over the paddle
     let s: [f32; 64] = [0.0; 64]
-    let fl: [f32; 128] = [0.0; 128]
+    let fl: [f32; 192] = [0.0; 192]
     pg_init(mut s, 7)
     pg_tick(mut s, mut fl, 1.0 / 60.0, 0.0, 1)
     s[S_PHASE] = PH_PLAY
@@ -32,7 +32,7 @@ test "swept paddle cannot be tunnelled" {
 test "paddle height changes the hit box" {
     // a ball that passes only the tall paddle
     let s: [f32; 64] = [0.0; 64]
-    let fl: [f32; 128] = [0.0; 128]
+    let fl: [f32; 192] = [0.0; 192]
     pg_init(mut s, 9)
     pg_tick(mut s, mut fl, 1.0 / 60.0, 0.0, 1)
     s[S_PHASE] = PH_PLAY
@@ -49,7 +49,7 @@ test "paddle height changes the hit box" {
 
 test "ripple ring emits and wraps" {
     let s: [f32; 64] = [0.0; 64]
-    let rp: [f32; 128] = [0.0; 128]
+    let rp: [f32; 192] = [0.0; 192]
     pg_init(mut s, 5)
     ripple_clear(mut rp, mut s)
     for i in 0..40 {
@@ -59,4 +59,35 @@ test "ripple ring emits and wraps" {
     assert s[S_RIP_IDX] == 8.0
     assert rp[0] == 100.0
     assert rp[3] == 1.0
+}
+
+test "ripple stride is six and the dir rides along" {
+    let s: [f32; 64] = [0.0; 64]
+    let rp: [f32; 192] = [0.0; 192]
+    pg_init(mut s, 5)
+    ripple_clear(mut rp, mut s)
+    ripple_emit_dir(mut rp, mut s, 640.0, 10.0, 0.9, 0.0, 1.0)
+    assert rp[0] == 640.0
+    assert rp[1] == 10.0
+    assert rp[3] == 0.9
+    assert rp[4] == 0.0
+    assert rp[5] == 1.0
+    // second slot sits six floats along
+    ripple_emit(mut rp, mut s, 100.0, 200.0, 0.5)
+    assert rp[6] == 100.0
+    assert rp[9] == 0.5
+}
+
+test "the shore wave pushes the ball down its face" {
+    let s: [f32; 64] = [0.0; 64]
+    let fl: [f32; 192] = [0.0; 192]
+    pg_init(mut s, 3)
+    pg_tick(mut s, mut fl, 1.0 / 60.0, 0.0, 1)
+    // put a crest on one side of the ball and the trough on the other
+    let t: f32 = s[S_T]
+    // pick a y whose height is 0 and rising (slope > 0)
+    let y0: f32 = WAVE_SPEED * t + WAVE_LEN * 0.25
+    assert wave_slope(s, y0) > 0.0
+    let push: f32 = wave_force(s, y0)
+    assert push > 0.0
 }
