@@ -83,7 +83,8 @@ async function boot() {
   st = new Float32Array(wasm.memory.buffer, statePtr, 64);
   wasm.pg_init(statePtr, 64, (Math.random() * 0xffffffff) >>> 0);
   seedAmbient();
-  document.getElementById("loading").classList.add("hide");
+  const lo = document.getElementById("loading");
+  if (location.search.includes("shot")) lo.remove(); else { lo.classList.add("hide"); setTimeout(() => lo.remove(), 900); }
   requestAnimationFrame(loop);
 }
 
@@ -150,8 +151,15 @@ function loop(now) {
     const py = st[K.PLY_Y];
     input = Math.max(-1, Math.min(1, (pointerY - py) / 48));
   }
-  const action = pendingAction;
+  let action = pendingAction;
   pendingAction = 0;
+  if (window.__auto && st) {
+    const p = st[K.PHASE];
+    if (p === PH_TITLE || p === PH_OVER) action = 1;
+    else if (p === PH_CHOICE) action = 2 + ((Math.random() * 3) | 0);
+    const dy = st[K.BALL_Y] - st[K.PLY_Y];
+    input = Math.max(-1, Math.min(1, dy / 40)) || input;
+  }
 
   const ph = wasm.pg_tick(statePtr, 64, dt, input, action);
 
@@ -642,6 +650,12 @@ function draw(dt, ph) {
     ctx.fillStyle = "rgba(255,255,255,0.9)";
     ctx.fillRect(W / 2 - 60, 178, 120 * Math.max(0, 1 - p), 4);
   }
+}
+
+// optional demo autopilot for screenshots: ?auto=1
+const AUTO = new URLSearchParams(location.search).has("auto");
+if (AUTO) {
+  window.__auto = true;
 }
 
 boot().catch((err) => {
