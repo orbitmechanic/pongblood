@@ -86,7 +86,7 @@ priv fn sweep_plane(bx: f32, bx2: f32, plane: f32, moving_right: bool) -> f32 {
 // The y the ball has at fraction t of this step.
 priv fn y_at(by: f32, vy: f32, d: f32, t: f32) -> f32 { by + vy * d * t }
 
-pub fn tick(mut s: [f32], mut fl: [f32], dt: f32, input: f32, action: u32) -> f32 {
+pub fn tick(mut s: [f32], mut rp: [f32], dt: f32, input: f32, action: u32) -> f32 {
     let d: f32 = clampf(dt, 0.0, 0.05)
     s[S_T] = s[S_T] + d
     s[S_PHASE_T] = s[S_PHASE_T] + d
@@ -103,19 +103,16 @@ pub fn tick(mut s: [f32], mut fl: [f32], dt: f32, input: f32, action: u32) -> f3
     if ph == PH_TITLE {
         s[S_PLY_Y] = CY + std.f32.sin(s[S_T] * 1.3) * 140.0
         s[S_AI_Y] = CY + std.f32.sin(s[S_T] * 1.1 + 2.0) * 140.0
-        fluid_step(mut fl)
         if action == 1 { start_run(mut s) }
         return s[S_PHASE]
     }
 
     if ph == PH_OVER {
-        fluid_step(mut fl)
         if action == 1 { start_run(mut s) }
         return s[S_PHASE]
     }
 
     if ph == PH_CHOICE {
-        fluid_step(mut fl)
         if action >= 2 && action <= 4 {
             let pick: u64 = S_CHOICE1 + (action - 2).to_u64()
             let id: u32 = s[pick].to_u32()
@@ -140,9 +137,10 @@ pub fn tick(mut s: [f32], mut fl: [f32], dt: f32, input: f32, action: u32) -> f3
     let py2: f32 = py + wf[1] * sus * 0.5
     s[S_PLY_Y] = clampf(py2, half, H - half)
 
-    // paddle motion disturbs the surface
-    if absf(pvy) > 8.0 {
-        fluid_impulse(mut fl, PAD_X, s[S_PLY_Y], 54.0, absf(pvy) * 0.00022)
+    // paddle motion leaves a wake: a small ripple every 0.07 s while it moves
+    if absf(pvy) > 40.0 && ripple_due(s, S_PAD_T, 0.07) {
+        s[S_PAD_T] = s[S_T]
+        ripple_emit(mut rp, mut s, PAD_X, s[S_PLY_Y], 0.25 + absf(pvy) * 0.0004)
     }
 
     // ── serve countdown ──────────────────────────────────────────────────────
@@ -154,7 +152,6 @@ pub fn tick(mut s: [f32], mut fl: [f32], dt: f32, input: f32, action: u32) -> f3
         s[S_AI_H] = ai_paddle_h(s)
         let h2: f32 = s[S_AI_H] * 0.5
         s[S_AI_Y] = clampf(s[S_AI_Y] + (CY - s[S_AI_Y]) * clampf(d * 2.0, 0.0, 1.0), h2, H - h2)
-        fluid_step(mut fl)
         return s[S_PHASE]
     }
 
@@ -169,7 +166,6 @@ pub fn tick(mut s: [f32], mut fl: [f32], dt: f32, input: f32, action: u32) -> f3
                 s[S_PHASE_T] = 0.0
             }
         }
-        fluid_step(mut fl)
         return s[S_PHASE]
     }
 
@@ -222,7 +218,7 @@ pub fn tick(mut s: [f32], mut fl: [f32], dt: f32, input: f32, action: u32) -> f3
                 out_vx = out_vx * 1.06
                 out_vy = out_vy * 1.06
             }
-            fluid_impulse(mut fl, PAD_X, hy, 80.0, 0.10 + std.f32.abs(sp) * 0.00010)
+            ripple_emit(mut rp, mut s, PAD_X + 10.0, hy, 1.5)
         }
     }
 
@@ -243,7 +239,7 @@ pub fn tick(mut s: [f32], mut fl: [f32], dt: f32, input: f32, action: u32) -> f3
             out_by = hy2
             s[S_RALLY] = s[S_RALLY] + 1.0
             s[S_LAST_HIT] = 2.0
-            fluid_impulse(mut fl, AI_X, hy2, 80.0, 0.10 + std.f32.abs(sp2) * 0.00010)
+            ripple_emit(mut rp, mut s, AI_X - 10.0, hy2, 1.5)
         }
     }
 
@@ -254,27 +250,36 @@ pub fn tick(mut s: [f32], mut fl: [f32], dt: f32, input: f32, action: u32) -> f3
         out_by = top_y
         out_vy = std.f32.abs(out_vy) * 0.98
         s[S_LAST_HIT] = 3.0
-        fluid_impulse(mut fl, out_bx, 12.0, 90.0, 0.07)
+        ripple_emit(mut rp, mut s, out_bx, 14.0, 0.9)
     }
     if out_vy > 0.0 && out_by + r > H {
         out_by = bot_y
         out_vy = -std.f32.abs(out_vy) * 0.98
         s[S_LAST_HIT] = 3.0
-        fluid_impulse(mut fl, out_bx, H - 12.0, 90.0, 0.07)
+        ripple_emit(mut rp, mut s, out_bx, H - 14.0, 0.9)
     }
 
-    // the moving ball drags a wake across the surface
-    fluid_impulse(mut fl, out_bx, out_by, 30.0, 0.020 + (std.f32.abs(out_vx) + std.f32.abs(out_vy)) * 0.000010)
+    // the moving ball drags a wake: one short ripple every 0.05 s, plus splash rings
+    // on hard hits (handled above by the paddle/wall emitters)
+    if ripple_due(s, S_WAKE_T, 0.05) {
+        s[S_WAKE_T] = s[S_T]
+        let speed: f32 = std.f32.sqrt(out_vx * out_vx + out_vy * out_vy)
+        ripple_emit(mut rp, mut s, out_bx, out_by, 0.18 + speed * 0.00025)
+    }
 
-    // rain and storm hammer the surface with random drops (no shared RNG: derived from the rain clock)
+    // rain: a drop ring here and there (weather-driven, from the rain clock)
     if s[S_WX] == WX_RAIN {
         let r1: f32 = absf(std.f32.sin(s[S_RAIN_T] * 97.13))
         let r2: f32 = absf(std.f32.sin(s[S_RAIN_T] * 41.77 + 1.3))
-        if r1 < 0.09 { fluid_impulse(mut fl, r2 * W, r1 * 400.0, 46.0, 0.12) }
+        if r1 < 0.09 && ripple_due(s, S_WAKE_T, 0.03) {
+            ripple_emit(mut rp, mut s, r2 * W, r1 * 500.0 + 40.0, 0.55)
+        }
     } else if s[S_WX] == WX_STORM {
         let r1: f32 = absf(std.f32.sin(s[S_RAIN_T] * 131.7))
         let r2: f32 = absf(std.f32.sin(s[S_RAIN_T] * 57.31 + 0.7))
-        if r1 < 0.16 { fluid_impulse(mut fl, r2 * W, r1 * 300.0, 52.0, 0.18) }
+        if r1 < 0.16 && ripple_due(s, S_WAKE_T, 0.03) {
+            ripple_emit(mut rp, mut s, r2 * W, r1 * 380.0 + 30.0, 0.8)
+        }
     }
 
     s[S_BALL_X] = out_bx
@@ -282,13 +287,11 @@ pub fn tick(mut s: [f32], mut fl: [f32], dt: f32, input: f32, action: u32) -> f3
     s[S_BALL_VX] = out_vx
     s[S_BALL_VY] = out_vy
 
-    fluid_step(mut fl)
-
     // ── scoring ───────────────────────────────────────────────────────────────
     if out_bx + r < 0.0 {
         s[S_PTS_A] = s[S_PTS_A] + 1.0
         s[S_BEST] = maxf(s[S_BEST], s[S_RALLY])
-        fluid_impulse(mut fl, 8.0, out_by, 120.0, 0.16)
+        ripple_emit(mut rp, mut s, 14.0, out_by, 2.0)
         if s[S_SHIELD] >= 1.0 {
             s[S_SHIELD] = s[S_SHIELD] - 1.0
             s[S_PHASE] = PH_SERVE
@@ -316,7 +319,7 @@ pub fn tick(mut s: [f32], mut fl: [f32], dt: f32, input: f32, action: u32) -> f3
         ai_adapt(mut s, true, s[S_RALLY])
         s[S_PHASE] = PH_POINT
         s[S_PHASE_T] = 0.0
-        fluid_impulse(mut fl, W - 8.0, out_by, 120.0, 0.16)
+        ripple_emit(mut rp, mut s, W - 14.0, out_by, 2.0)
         return s[S_PHASE]
     }
 

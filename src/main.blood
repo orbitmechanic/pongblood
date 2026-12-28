@@ -8,20 +8,20 @@ pub fn pg_init(mut s: [f32], seed: u32) -> f32 {
     s[S_PHASE]
 }
 
-/// Tick the sim. `fl` is the fluid heightfield buffer of fluid_len() f32s.
+/// Tick the sim. `rp` is the ripple ring buffer: ripple_len() f32s of (x, y, t, strength).
 @export("pg_tick")
-pub fn pg_tick(mut s: [f32], mut fl: [f32], dt: f32, input: f32, action: u32) -> f32 {
-    tick(mut s, mut fl, dt, input, action)
+pub fn pg_tick(mut s: [f32], mut rp: [f32], dt: f32, input: f32, action: u32) -> f32 {
+    tick(mut s, mut rp, dt, input, action)
 }
 
-@export("pg_fluid_len")
-pub fn pg_fluid_len() -> u32 {
-    fluid_len().to_u32()
+@export("pg_ripple_len")
+pub fn pg_ripple_len() -> u32 {
+    ripple_len().to_u32()
 }
 
-@export("pg_fluid_clear")
-pub fn pg_fluid_clear(mut fl: [f32]) -> u32 {
-    fluid_clear(mut fl)
+@export("pg_ripple_clear")
+pub fn pg_ripple_clear(mut rp: [f32], mut s: [f32]) -> u32 {
+    ripple_clear(mut rp, mut s)
     0
 }
 

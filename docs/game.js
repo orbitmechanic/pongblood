@@ -1,11 +1,16 @@
 // PONG: ABYSSAL RALLY — renderer.
-// The simulation lives in pong.wasm, compiled from Blood (see ../src):
-//   state  = a flat f32 array of 64 slots (src/layout.blood)
-//   fluid  = a 96x48 wave height field (src/fluid.blood), the water surface
-// This file reads both and draws them with Canvas 2D.
+//
+// Two layers:
+//   #gl    a WebGL2 fragment shader draws the water surface. It is NOT a
+//          simulation: the Blood core publishes a ring buffer of ripple
+//          sources (x, y, birth, strength) and the shader evaluates expanding,
+//          rapidly decaying rings analytically per pixel. Cheap and local.
+//   #game  a transparent Canvas2D layer on top: paddles, ball, HUD, screens.
+//
+// The simulation itself (physics, weather, upgrades, rival) is pong.wasm.
 
 const W = 1280, H = 720;
-const GW = 160, GH = 90;         // fluid grid (must match src/fluid.blood)
+const RIP_MAX = 32, RIP_STRIDE = 4;
 
 const K = {
   T: 0, PHASE: 1, PHASE_T: 2, RNG: 3,
@@ -14,8 +19,8 @@ const K = {
   PTS_P: 16, PTS_A: 17, RALLY: 18, BEST: 19, LIVES: 20, DEPTH: 21,
   TARGET: 22, AI_SKILL: 23, AI_RT: 24, AI_TGT: 25, AI_ERR: 26,
   WX: 27, WX_T: 28, WX_DUR: 29, WX_INT: 30, CUR_X: 31, CUR_Y: 32,
-  RAIN_T: 33, FEED: 34,
-  SCORE: 37, SHIELD: 38, SPEED: 39, LAST_HIT: 40, BANNER_T: 42,
+  RAIN_T: 33, FEED: 34, RIP_IDX: 35, WAKE_T: 36,
+  SCORE: 37, SHIELD: 38, SPEED: 39, LAST_HIT: 40, PAD_T: 41, BANNER_T: 42,
   HITS: 43, WINS: 44, AI_FLAG: 45, UP: 46,
   C1: 56, C2: 57, C3: 58, TIER: 59, LEVEL: 60, XP: 61, RUN: 62, GM: 63,
 };
@@ -26,27 +31,19 @@ const PAD_X = 64, PAD_HW = 9, AI_X = 1216;
 const UP_NAMES = ["FIN DRIVE","TIDE STRETCH","LEAD CORE","SEA ANCHOR","WARD SHELL","SURGE COIL","TIDE CALL","HARPOON LINE","VORTEX SPIN","PEARL BONUS"];
 const UP_GLYPH = ["≫","↕","◉","⚓","✦","⚡","〰","➤","◌","◈"];
 const WX_COLOR = ["#7fe9ff","#8dff7a","#b9a2ff","#49d4ff","#4a6f7c","#ff8ad8"];
-const WX_LABEL = ["STILL WATER","ACID RAIN","THUNDERSTORM","RIPTIDE","ABYSSAL FOG","MAELSTROM"];
 
+const glCanvas = document.getElementById("gl");
 const canvas = document.getElementById("game");
-const ctx = canvas.getContext("2d", { alpha: false });
-
-// the water surface is rendered small and scaled up — soft, cheap, and it is
-// exactly the resolution the simulation integrates at
-const surf = document.createElement("canvas");
-surf.width = GW; surf.height = GH;
-const sctx = surf.getContext("2d");
-const surfImg = sctx.createImageData(GW, GH);
+const ctx = canvas.getContext("2d");           // transparent overlay
 
 let wasm = null;
-let statePtr = 0, strPtr = 0, fluidPtr = 0, fluidLen = 0;
-let st = null, fl = null;
+let statePtr = 0, strPtr = 0, ripPtr = 0, ripLen = 0;
+let st = null, rp = null;
 let pendingAction = 0;
 let keys = {};
 let pointerY = null;
-let wheelY = 0;                  // scroll-wheel driven target, in canvas units
-let wheelActive = 0;
-let pointerIdle = 0;   // seconds since the last pointer/wheel event
+let wheelY = 0;
+let pointerIdle = 0;
 let lastHit = 0, shake = 0, flash = 0, lightning = 0;
 let trail = [];
 let sparks = [];
@@ -84,6 +81,144 @@ function initAudio() {
   try { audio = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { audio = null; }
 }
 
+// ── WebGL2 water ─────────────────────────────────────────────────────────────
+const VS = `#version 300 es
+in vec2 a_pos;
+void main() { gl_Position = vec4(a_pos, 0.0, 1.0); }
+`;
+
+const FS = `#version 300 es
+precision highp float;
+out vec4 outColor;
+
+uniform vec2  u_res;      // arena size in world units (1280,720)
+uniform float u_time;
+uniform float u_wx;       // weather id
+uniform vec2  u_cur;      // riptide direction
+uniform vec4  u_rip[${RIP_MAX}];   // x, y, birth, strength
+
+const float RING_SPEED = 300.0;   // world units / s
+const float RING_LIFE  = 0.85;    // seconds before a ring is gone
+const float RING_FREQ  = 0.085;   // crest spacing
+
+// Slow ambient chop — small, court-sized, never a swell.
+float baseNoise(vec2 p, float t) {
+  float n = 0.0;
+  n += sin(p.x * 0.0105 + t * 0.55) * 0.50;
+  n += sin(p.y * 0.0131 - t * 0.42 + 1.7) * 0.50;
+  n += sin((p.x + p.y) * 0.0083 + t * 0.34 + 0.6) * 0.40;
+  n += sin((p.x - p.y) * 0.0151 - t * 0.61) * 0.22;
+  n += sin(p.x * 0.041 + t * 1.1) * 0.08;
+  return n;
+}
+
+void main() {
+  vec2 p = vec2(gl_FragCoord.x / u_res.x, 1.0 - gl_FragCoord.y / u_res.y) * u_res;
+
+  float baseAmp = (u_wx > 2.5 && u_wx < 3.5) ? 0.85 : 0.55;
+  float e = 9.0;
+  float nx = (baseNoise(p + vec2(e, 0.0), u_time) - baseNoise(p - vec2(e, 0.0), u_time)) * baseAmp;
+  float ny = (baseNoise(p + vec2(0.0, e), u_time) - baseNoise(p - vec2(0.0, e), u_time)) * baseAmp;
+
+  // analytic ripple rings from the Blood simulation's source buffer
+  for (int i = 0; i < ${RIP_MAX}; i++) {
+    vec4 s = u_rip[i];
+    if (s.w <= 0.0) continue;
+    float age = u_time - s.z;
+    if (age < 0.0 || age > RING_LIFE) continue;
+    vec2 d = p - s.xy;
+    float dist = length(d) + 0.0001;
+    float radius = age * RING_SPEED;
+    float q = dist - radius;
+    if (abs(q) > 120.0) continue;
+    float env = s.w * exp(-age * 4.2);
+    float w = 26.0 + age * 40.0;
+    float g = exp(-(q * q) / (w * w));
+    // slope of a crest/trough pair travelling outward
+    float dh = env * g * (-2.0 * q / (w * w) * cos(q * RING_FREQ) - RING_FREQ * sin(q * RING_FREQ));
+    vec2 dir = d / dist;
+    nx += dir.x * dh * 26.0;
+    ny += dir.y * dh * 26.0;
+  }
+
+  vec3 n = normalize(vec3(-nx, -ny, 1.0));
+
+  // key light low and to the upper left
+  vec3 L = normalize(vec3(-0.52, -0.62, 0.58));
+  float diff = max(dot(n, L), 0.0);
+
+  // tight specular
+  vec3 Hh = normalize(L + vec3(0.0, 0.0, 1.0));
+  float spec = pow(max(dot(n, Hh), 0.0), 36.0) * 1.15;
+
+  // water colour: deep troughs → teal → cyan crest
+  float lum = diff * diff;
+  vec3 deep  = vec3(0.006, 0.050, 0.098);
+  vec3 mid   = vec3(0.028, 0.235, 0.360);
+  vec3 crest = vec3(0.300, 0.680, 0.760);
+  vec3 col = mix(deep, mid, smoothstep(0.0, 0.75, lum));
+  col = mix(col, crest, smoothstep(0.55, 1.0, lum) * 0.85);
+
+  // foam where the surface breaks (steep gradient)
+  float steep = clamp((abs(nx) + abs(ny)) * 0.55, 0.0, 1.0);
+  col = mix(col, vec3(0.86, 0.95, 0.98), pow(steep, 1.6) * 0.55);
+
+  col += vec3(1.0, 0.98, 0.92) * spec;
+
+  // faint horizon light so the top of the arena reads as further away
+  col += vec3(0.02, 0.05, 0.07) * smoothstep(0.55, 0.0, p.y / u_res.y);
+
+  outColor = vec4(col, 1.0);
+}
+`;
+
+let gl = null, glProg = null, glRipLoc = null, glTimeLoc = null, glWxLoc = null, glCurLoc = null;
+
+function initGL() {
+  gl = glCanvas.getContext("webgl2", { antialias: false, alpha: false, powerPreference: "high-performance" });
+  if (!gl) return false;
+  const compile = (type, src) => {
+    const sh = gl.createShader(type);
+    gl.shaderSource(sh, src); gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(sh));
+    return sh;
+  };
+  const vs = compile(gl.VERTEX_SHADER, VS);
+  const fs = compile(gl.FRAGMENT_SHADER, FS);
+  glProg = gl.createProgram();
+  gl.attachShader(glProg, vs); gl.attachShader(glProg, fs); gl.linkProgram(glProg);
+  if (!gl.getProgramParameter(glProg, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(glProg));
+  gl.useProgram(glProg);
+
+  const buf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+  const loc = gl.getAttribLocation(glProg, "a_pos");
+  gl.enableVertexAttribArray(loc);
+  gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+
+  glTimeLoc = gl.getUniformLocation(glProg, "u_time");
+  glWxLoc = gl.getUniformLocation(glProg, "u_wx");
+  glCurLoc = gl.getUniformLocation(glProg, "u_cur");
+  glRipLoc = gl.getUniformLocation(glProg, "u_rip");
+  gl.uniform2f(gl.getUniformLocation(glProg, "u_res"), W, H);
+  return true;
+}
+
+const ripUniform = new Float32Array(RIP_MAX * 4);
+
+function drawWater() {
+  if (!gl || !glProg) return;
+  gl.viewport(0, 0, glCanvas.width, glCanvas.height);
+  gl.useProgram(glProg);
+  gl.uniform1f(glTimeLoc, time);
+  gl.uniform1f(glWxLoc, st ? st[K.WX] : 0);
+  gl.uniform2f(glCurLoc, st ? st[K.CUR_X] : 0, st ? st[K.CUR_Y] : 0);
+  if (rp) ripUniform.set(rp.subarray(0, RIP_MAX * 4)); else ripUniform.fill(0);
+  gl.uniform4fv(glRipLoc, ripUniform);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+
 // ── boot ─────────────────────────────────────────────────────────────────────
 async function boot() {
   const res = await fetch("pong.wasm");
@@ -93,14 +228,15 @@ async function boot() {
 
   statePtr = wasm.blood_alloc(64 * 4, 4) >>> 0;
   strPtr = wasm.blood_alloc(256, 1) >>> 0;
-  fluidLen = wasm.pg_fluid_len() >>> 0;
-  fluidPtr = wasm.blood_alloc(fluidLen * 4, 4) >>> 0;
+  ripLen = wasm.pg_ripple_len() >>> 0;
+  ripPtr = wasm.blood_alloc(ripLen * 4, 4) >>> 0;
 
   st = new Float32Array(wasm.memory.buffer, statePtr, 64);
-  fl = new Float32Array(wasm.memory.buffer, fluidPtr, fluidLen);
+  rp = new Float32Array(wasm.memory.buffer, ripPtr, ripLen);
 
   wasm.pg_init(statePtr, 64, (Math.random() * 0xffffffff) >>> 0);
-  wasm.pg_fluid_clear(fluidPtr, fluidLen);
+  wasm.pg_ripple_clear(ripPtr, ripLen, statePtr, 64);
+  try { initGL(); } catch (e) { console.warn("water shader failed:", e); gl = null; glProg = null; }
   seedGlints();
 
   const lo = document.getElementById("loading");
@@ -109,7 +245,7 @@ async function boot() {
 }
 
 function seedGlints() {
-  for (let i = 0; i < 160; i++) glints.push({ x: rnd(0, W), y: rnd(0, H), s: rnd(0.6, 2.4), ph: rnd(0, 6.28), sp: rnd(0.5, 2.5) });
+  for (let i = 0; i < 90; i++) glints.push({ x: rnd(0, W), y: rnd(0, H), s: rnd(0.5, 1.8), ph: rnd(0, 6.28), sp: rnd(0.5, 2.2) });
 }
 
 // ── input ────────────────────────────────────────────────────────────────────
@@ -150,14 +286,12 @@ canvas.addEventListener("pointermove", (ev) => {
 });
 canvas.addEventListener("pointerup", () => { pointerY = null; });
 
-// Scroll wheel drives the paddle. One notch is a fixed slice of the arena, so
-// the feel does not depend on how many wheel events the device fires.
+// Scroll wheel drives the paddle; one notch is a fixed slice of the arena.
 canvas.addEventListener("wheel", (ev) => {
   ev.preventDefault();
   initAudio();
   const unit = ev.deltaMode === 1 ? ev.deltaY * 32 : (ev.deltaMode === 2 ? ev.deltaY * H : ev.deltaY);
   wheelY = Math.max(0, Math.min(H, wheelY + unit * 0.9));
-  wheelActive = 1.0;
   pointerY = wheelY;
   pointerIdle = 0;
 }, { passive: false });
@@ -173,8 +307,8 @@ function loop(now) {
   let input = 0;
   if (keys["ArrowUp"] || keys["w"] || keys["W"]) input -= 1;
   if (keys["ArrowDown"] || keys["s"] || keys["S"]) input += 1;
-  // pointer or wheel aiming: only while it is actually being used, so the
-  // keyboard still works the moment you stop scrolling
+
+  // pointer/wheel aiming only while it is actually being used
   pointerIdle += dt;
   if (pointerY !== null && pointerIdle < 0.45 && st) {
     const py = st[K.PLY_Y];
@@ -182,7 +316,6 @@ function loop(now) {
   } else if (pointerY !== null) {
     pointerY = null;
   }
-  wheelActive = Math.max(0, wheelActive - dt * 1.4);
 
   let action = pendingAction;
   pendingAction = 0;
@@ -194,7 +327,7 @@ function loop(now) {
     input = Math.max(-1, Math.min(1, dy / 40)) || input;
   }
 
-  const ph = wasm.pg_tick(statePtr, 64, fluidPtr, fluidLen, dt, input, action);
+  wasm.pg_tick(statePtr, 64, ripPtr, ripLen, dt, input, action);
 
   const hit = st[K.LAST_HIT];
   if (hit !== lastHit) {
@@ -207,7 +340,7 @@ function loop(now) {
   if (scoreNow > (loop._lastScore || 0)) { flash = 0.35; beep(880, 0.14, "square", 0.05); }
   loop._lastScore = scoreNow;
 
-  draw(dt, ph);
+  draw(dt);
   requestAnimationFrame(loop);
 }
 
@@ -250,121 +383,25 @@ function glowText(text, x, y, font, fill, glow, blur = 18, align = "center") {
   ctx.fillText(text, x, y); ctx.shadowBlur = 0;
 }
 
-// ── the water surface: heightfield → shaded pixels ───────────────────────────
-// Every frame reads the 96x48 height field the Blood sim integrates and turns it
-// into a normal-mapped, sun-lit patch of moving water. Light direction is from
-// the upper left, so the swell reads as a real surface, not a texture.
-function paintSurface(t) {
-  const d = surfImg.data;
-  const n = GW * GH;
-  const warm = st ? (st[K.WX] === 2 ? 0.55 : 1.0) : 1.0;
-  for (let i = 0; i < n; i++) {
-    const h = fl[i];
-    const x = i % GW, y = (i / GW) | 0;
-    const hl = x > 0 ? fl[i - 1] : 0;
-    const hr = x < GW - 1 ? fl[i + 1] : 0;
-    const hu = y > 0 ? fl[i - GW] : 0;
-    const hd = y < GH - 1 ? fl[i + GW] : 0;
-    // slope of the surface: a bigger gain makes the swell read at this scale
-    const dx = (hr - hl) * 26.0;
-    const dy = (hd - hu) * 26.0;
-
-    const nx = -dx, ny = -dy, nz = 1;
-    const inv = 1 / Math.sqrt(nx * nx + ny * ny + 1);
-    const nxn = nx * inv, nyn = ny * inv, nzn = nz * inv;
-
-    // key light low and to the upper left (a sun near the horizon)
-    const lx = -0.52, ly = -0.62, lz = 0.58;
-    const diff = Math.max(0, nxn * lx + nyn * ly + nzn * lz);
-
-    // half vector for a tight specular
-    const hxv = lx, hyv = ly, hzv = lz + 1;
-    const hlen = Math.sqrt(hxv * hxv + hyv * hyv + hzv * hzv);
-    const ndh = Math.max(0, (nxn * hxv + nyn * hyv + nzn * hzv) / hlen);
-    const spec = Math.pow(ndh, 16) * 1.6;
-
-    // water body: near-black troughs, teal mid, bright cyan-green crest
-    const lum = diff * diff;
-    let r = 2 + 70 * lum * warm;
-    let g = 14 + 175 * lum;
-    let b = 30 + 205 * lum;
-
-    // foam where the surface breaks
-    const steep = Math.min(1, Math.max(0, (Math.abs(dx) + Math.abs(dy)) - 0.9) * 0.45);
-    r += 240 * steep; g += 245 * steep; b += 245 * steep;
-
-    // specular crest light
-    r += 255 * spec; g += 250 * spec; b += 235 * spec;
-
-    const p = i * 4;
-    d[p] = Math.max(0, Math.min(255, r));
-    d[p + 1] = Math.max(0, Math.min(255, g));
-    d[p + 2] = Math.max(0, Math.min(255, b));
-    d[p + 3] = 255;
-  }
-  sctx.putImageData(surfImg, 0, 0);
-}
-
-function drawSurface(t) {
-  // deep base gradient under the water
-  const g = ctx.createLinearGradient(0, 0, 0, H);
-  g.addColorStop(0, "#07202b");
-  g.addColorStop(0.5, "#04151d");
-  g.addColorStop(1, "#020b10");
-  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
-
-  paintSurface(t);
-  ctx.save();
-  ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = "high";
-  ctx.globalAlpha = 0.96;
-  ctx.drawImage(surf, 0, 0, GW, GH, 0, 0, W, H);
-  ctx.restore();
-
-  // soft swell lines, drawn over the field to add scale to the water
-  ctx.save();
-  ctx.globalCompositeOperation = "screen";
-  for (let i = 0; i < 5; i++) {
-    const yy = 90 + i * 150;
-    ctx.strokeStyle = `rgba(150,240,255,${0.05 + 0.02 * Math.sin(t * 0.7 + i)})`;
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    for (let x = 0; x <= W; x += 24) {
-      const off = Math.sin(x * 0.007 + t * 0.6 + i * 1.3) * 14;
-      if (x === 0) ctx.moveTo(x, yy + off); else ctx.lineTo(x, yy + off);
-    }
-    ctx.stroke();
-  }
-  ctx.restore();
-
-  // glints high on the wave crests
-  for (const gl of glints) {
-    const a = Math.max(0, Math.sin(gl.ph)) * 0.35;
-    if (a < 0.05) continue;
-    ctx.fillStyle = `rgba(220,250,255,${a})`;
-    ctx.beginPath(); ctx.arc(gl.x, gl.y, gl.s, 0, 6.2832); ctx.fill();
-  }
-}
-
-// ── weather overlays ─────────────────────────────────────────────────────────
+// ── weather overlays (on the 2D layer) ───────────────────────────────────────
 function drawWeather(t, wx) {
   if (wx === 1) {
     ctx.save();
-    ctx.fillStyle = "rgba(70,200,90,0.05)"; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = "rgba(70,200,90,0.04)"; ctx.fillRect(0, 0, W, H);
     for (let i = 0; i < 90; i++) {
       const sx = ((i * 137.5 + t * 60) % W), sy = ((i * 91.7 + t * 620) % H);
-      ctx.strokeStyle = "rgba(150,255,140,0.35)"; ctx.lineWidth = 1.4;
+      ctx.strokeStyle = "rgba(150,255,140,0.30)"; ctx.lineWidth = 1.4;
       ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(sx - 3, sy + 16); ctx.stroke();
     }
     ctx.restore();
   } else if (wx === 2) {
     ctx.save();
-    ctx.fillStyle = "rgba(120,110,220,0.06)"; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = "rgba(120,110,220,0.05)"; ctx.fillRect(0, 0, W, H);
     if (lightning <= 0 && Math.random() < 0.008) { lightning = 1; beep(60, 0.35, "sawtooth", 0.07); }
     if (lightning > 0) { ctx.fillStyle = `rgba(220,225,255,${lightning * 0.4})`; ctx.fillRect(0, 0, W, H); }
     for (let i = 0; i < 60; i++) {
       const sx = ((i * 211.3 + t * 140) % W), sy = ((i * 71.1 + t * 780) % H);
-      ctx.strokeStyle = "rgba(190,200,255,0.25)"; ctx.lineWidth = 1;
+      ctx.strokeStyle = "rgba(190,200,255,0.22)"; ctx.lineWidth = 1;
       ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(sx - 14, sy + 30); ctx.stroke();
     }
     ctx.restore();
@@ -372,7 +409,7 @@ function drawWeather(t, wx) {
     const cx = st ? st[K.CUR_X] : 30, cy = st ? st[K.CUR_Y] : 20;
     const ang = Math.atan2(cy, cx);
     ctx.save(); ctx.translate(W / 2, H / 2); ctx.rotate(ang);
-    ctx.strokeStyle = "rgba(90,220,255,0.18)"; ctx.lineWidth = 2;
+    ctx.strokeStyle = "rgba(90,220,255,0.14)"; ctx.lineWidth = 2;
     for (let i = 0; i < 26; i++) {
       const yy = -360 + i * 29;
       const off = ((t * 260 + i * 71) % 1400) - 700;
@@ -382,14 +419,14 @@ function drawWeather(t, wx) {
   } else if (wx === 4) {
     ctx.save();
     const g = ctx.createRadialGradient(W / 2, H / 2, 220, W / 2, H / 2, 900);
-    g.addColorStop(0, "rgba(10,50,66,0.0)"); g.addColorStop(1, "rgba(4,22,30,0.72)");
+    g.addColorStop(0, "rgba(10,50,66,0.0)"); g.addColorStop(1, "rgba(4,22,30,0.66)");
     ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
     ctx.restore();
   } else if (wx === 5) {
     ctx.save();
     ctx.translate(W / 2, H / 2); ctx.rotate(t * 1.1);
     for (let r = 0; r < 5; r++) {
-      ctx.strokeStyle = `rgba(255,120,220,${0.14 - r * 0.02})`;
+      ctx.strokeStyle = `rgba(255,120,220,${0.12 - r * 0.02})`;
       ctx.lineWidth = 3 + r * 2;
       ctx.beginPath(); ctx.arc(0, 0, 90 + r * 70, 0, 4.2); ctx.stroke();
     }
@@ -398,32 +435,9 @@ function drawWeather(t, wx) {
 }
 
 // ── paddles and ball ─────────────────────────────────────────────────────────
-// A paddle is a hull clearing the water: bright crest, foam skirt, wake behind it.
 function drawPaddle(x, y, h, hw, hue, isAI) {
   const top = y - h / 2;
   ctx.save();
-
-  // foam skirt: sampled from the heightfield in a ring around the paddle
-  const gx = Math.max(1, Math.min(GW - 2, Math.round(x / W * GW)));
-  const gy = Math.max(1, Math.min(GH - 2, Math.round(y / H * GH)));
-  let foam = 0;
-  for (let k = -4; k <= 4; k++) {
-    const sy = Math.max(0, Math.min(GH - 1, gy + k));
-    for (let j = -2; j <= 2; j++) {
-      const sx = Math.max(0, Math.min(GW - 1, gx + j));
-      const v = Math.abs(fl[sy * GW + sx]);
-      if (v > foam) foam = v;
-    }
-  }
-  const fa = Math.min(0.5, foam * 1.15);
-  if (fa > 0.02) {
-    ctx.globalAlpha = fa;
-    ctx.fillStyle = "rgba(210,250,255,1)";
-    rr(x - hw - 9, top - 7, hw * 2 + 18, h + 14, hw + 8); ctx.fill();
-    ctx.globalAlpha = 1;
-  }
-
-  // body
   ctx.shadowColor = hue; ctx.shadowBlur = 26;
   const g = ctx.createLinearGradient(x - hw, 0, x + hw, 0);
   g.addColorStop(0, "#ffffff"); g.addColorStop(0.45, hue); g.addColorStop(1, "rgba(255,255,255,0.9)");
@@ -431,7 +445,6 @@ function drawPaddle(x, y, h, hw, hue, isAI) {
   rr(x - hw, top, hw * 2, h, hw); ctx.fill();
   ctx.shadowBlur = 0;
 
-  // wet highlight
   ctx.fillStyle = "rgba(255,255,255,0.7)";
   rr(x - 2, top + 8, 3, h - 16, 1.5); ctx.fill();
 
@@ -446,7 +459,6 @@ function drawPaddle(x, y, h, hw, hue, isAI) {
 
 function drawBall() {
   const bx = st[K.BALL_X], by = st[K.BALL_Y], r = st[K.BALL_R];
-  // wake
   for (let i = 0; i < trail.length; i++) {
     const p = trail[i];
     const a = (p.life / 0.42) * 0.42;
@@ -534,7 +546,7 @@ function drawHUD(ph) {
 // ── title / choice / over screens ────────────────────────────────────────────
 function drawTitle(t) {
   ctx.save();
-  ctx.fillStyle = "rgba(2,12,20,0.5)"; ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = "rgba(2,12,20,0.42)"; ctx.fillRect(0, 0, W, H);
   ctx.translate(W / 2, 250); ctx.rotate(t * 0.25);
   for (let i = 0; i < 14; i++) {
     ctx.rotate(Math.PI * 2 / 14);
@@ -546,7 +558,7 @@ function drawTitle(t) {
   glowText("PONG", W / 2, 210, "900 150px Bangers, cursive", "#ffffff", "#4fe3ff", 40);
   glowText("ABYSSAL RALLY", W / 2, 330, "900 64px Bangers, cursive", "#ff7ad1", "#ff2fa0", 30);
   glowText("海面のラリー", W / 2, 392, "700 30px 'Noto Sans JP', sans-serif", "#9fe6ff", "#39c9ff", 14);
-  glowText("ON THE WATER SURFACE · ROGUELIKE · ADAPTIVE RIVAL", W / 2, 440, "600 15px Orbitron, sans-serif", "#7fd4e6", "#2c9ec2", 8);
+  glowText("COURT-SIZED WATER SURFACE · ROGUELIKE · ADAPTIVE RIVAL", W / 2, 440, "600 15px Orbitron, sans-serif", "#7fd4e6", "#2c9ec2", 8);
 
   const pulse = 0.5 + 0.5 * Math.sin(t * 4);
   glowText("PRESS SPACE  /  TAP TO DIVE", W / 2, 528, `700 ${20 + pulse * 4}px Orbitron, sans-serif`, "#ffffff", "#5fe0ff", 18);
@@ -556,7 +568,7 @@ function drawTitle(t) {
 
 function drawChoice() {
   ctx.save();
-  ctx.fillStyle = "rgba(2,12,20,0.72)"; ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = "rgba(2,12,20,0.70)"; ctx.fillRect(0, 0, W, H);
   ctx.restore();
 
   glowText("CHOOSE A MUTATION", W / 2, 120, "900 44px Bangers, cursive", "#ffffff", "#4fe3ff", 22);
@@ -574,7 +586,7 @@ function drawChoice() {
     const hue = i === 0 ? "#4fe3ff" : i === 1 ? "#ffd166" : "#ff7ad1";
     ctx.save();
     ctx.shadowColor = hue; ctx.shadowBlur = 24;
-    ctx.fillStyle = "rgba(6,26,38,0.92)";
+    ctx.fillStyle = "rgba(6,26,38,0.94)";
     rr(x, y, cardW, cardH, 10); ctx.fill();
     ctx.shadowBlur = 0;
     ctx.strokeStyle = hue; ctx.lineWidth = 2.5;
@@ -614,7 +626,7 @@ function wrapText(text, cx, y, maxW, lh) {
 
 function drawOver(t) {
   ctx.save();
-  ctx.fillStyle = "rgba(2,10,18,0.76)"; ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = "rgba(2,10,18,0.74)"; ctx.fillRect(0, 0, W, H);
   ctx.restore();
 
   glowText("YOU SANK", W / 2, 220, "900 110px Bangers, cursive", "#ff5a7a", "#ff1f4a", 36);
@@ -628,28 +640,31 @@ function drawOver(t) {
 }
 
 // ── the frame ────────────────────────────────────────────────────────────────
-function draw(dt, ph) {
+function draw(dt) {
   updateParticles(dt);
+  const ph = st[K.PHASE];
+  const wx = st[K.WX] | 0;
 
+  // 1) GPU water
+  drawWater();
+
+  // 2) overlay — the 2D layer is transparent, so it must be cleared every frame
+  ctx.clearRect(0, 0, W, H);
   ctx.save();
   if (shake > 0) ctx.translate(rnd(-shake, shake), rnd(-shake, shake));
 
-  const wx = st[K.WX] | 0;
-  drawSurface(time);
   drawWeather(time, wx);
 
-  // the pitch line across the surface
   if (ph !== PH_TITLE && ph !== PH_CHOICE && ph !== PH_OVER) {
     ctx.save();
     ctx.setLineDash([14, 16]);
     ctx.lineDashOffset = -time * 40;
-    ctx.strokeStyle = "rgba(170,245,255,0.30)"; ctx.lineWidth = 3;
+    ctx.strokeStyle = "rgba(200,250,255,0.28)"; ctx.lineWidth = 3;
     ctx.beginPath(); ctx.moveTo(W / 2, 0); ctx.lineTo(W / 2, H); ctx.stroke();
     ctx.restore();
   }
 
   const showPlay = ph !== PH_TITLE && ph !== PH_OVER;
-
   if (showPlay) {
     drawPaddle(PAD_X, st[K.PLY_Y], st[K.PLY_H], PAD_HW, "#5fe8ff", false);
     drawPaddle(AI_X, st[K.AI_Y], st[K.AI_H], PAD_HW, "#ff5ac8", true);
@@ -664,8 +679,7 @@ function draw(dt, ph) {
       ctx.restore();
     }
   }
-
-  ctx.restore(); // shake
+  ctx.restore();
 
   if (flash > 0) { ctx.fillStyle = `rgba(180,245,255,${flash * 0.5})`; ctx.fillRect(0, 0, W, H); }
   if (showPlay) drawHUD(ph);

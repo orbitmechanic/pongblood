@@ -1,0 +1,31 @@
+namespace pong;
+
+// Water is no longer simulated on the CPU. The sim only publishes a ring buffer
+// of ripple *sources* — a point, the time it fired, and a strength. The GPU
+// shader turns those into expanding, rapidly decaying rings (see docs/game.js).
+// Each entry is 4 f32: x, y, birth time, strength. Emitting is O(1).
+
+pub const RIPPLE_MAX: u64 = 32
+pub const RIPPLE_STRIDE: u64 = 4
+
+pub fn ripple_len() -> u64 { RIPPLE_MAX * RIPPLE_STRIDE }
+
+pub fn ripple_clear(mut rp: [f32], mut s: [f32]) {
+    for i in 0..rp.len() { rp[i] = 0.0 }
+    s[S_RIP_IDX] = 0.0
+}
+
+pub fn ripple_emit(mut rp: [f32], mut s: [f32], x: f32, y: f32, strength: f32) {
+    let idx: u64 = s[S_RIP_IDX].to_u64() % RIPPLE_MAX
+    let base: u64 = idx * RIPPLE_STRIDE
+    rp[base] = x
+    rp[base + 1] = y
+    rp[base + 2] = s[S_T]
+    rp[base + 3] = strength
+    s[S_RIP_IDX] = (idx + 1).to_f32()
+}
+
+// A ripple source is only worth emitting if the ring has room / time has passed.
+pub fn ripple_due(s: [f32], slot: u64, gap: f32) -> bool {
+    s[S_T] - s[slot] >= gap
+}
