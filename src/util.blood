@@ -1,0 +1,24 @@
+namespace pong;
+
+pub fn clampf(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+pub fn absf(x: f32) -> f32 { if x < 0.0 { -x } else { x } }
+
+// xorshift32 kept inside one f32 slot (raw bits) so state stays a flat f32 array.
+pub fn next01(mut s: [f32], slot: u64) -> f32 {
+    let b: u32 = std.f32.to_bits(s[slot])
+    let x: u32 = b ^ (b << 13)
+    let y: u32 = x ^ (x >> 17)
+    let z: u32 = y ^ (y << 5)
+    s[slot] = std.f32.from_bits(z)
+    let m: u32 = z >> 8
+    m.to_f32() / 16777216.0
+}
+
+pub fn range(mut s: [f32], lo: f32, hi: f32) -> f32 {
+    lo + (hi - lo) * next01(mut s, S_RNG)
+}
+
+pub fn sign01(v: f32) -> f32 { if v < 0.0 { -1.0 } else { 1.0 } }

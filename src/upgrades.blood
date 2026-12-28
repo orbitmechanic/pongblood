@@ -1,0 +1,105 @@
+namespace pong;
+
+// Ten upgrades. Count for id N lives in slot S_UP_BASE + N.
+pub const U_SPEED: u32 = 0
+pub const U_SIZE: u32 = 1
+pub const U_HEAVY: u32 = 2
+pub const U_ANCHOR: u32 = 3
+pub const U_WARD: u32 = 4
+pub const U_SURGE: u32 = 5
+pub const U_TIDE: u32 = 6
+pub const U_LINE: u32 = 7
+pub const U_CURVE: u32 = 8
+pub const U_PEARL: u32 = 9
+pub const U_COUNT: u32 = 10
+
+pub fn upgrade_count(s: [f32], id: u32) -> u32 {
+    s[S_UP_BASE + id.to_u64()].to_u32()
+}
+
+pub fn upgrade_add(mut s: [f32], id: u32) -> f32 {
+    let slot: u64 = S_UP_BASE + id.to_u64()
+    s[slot] = s[slot] + 1.0
+    s[slot]
+}
+
+pub fn upgrade_name(id: u32) -> str {
+    if id == U_SPEED { "FIN DRIVE" }
+    else if id == U_SIZE { "TIDE STRETCH" }
+    else if id == U_HEAVY { "LEAD CORE" }
+    else if id == U_ANCHOR { "SEA ANCHOR" }
+    else if id == U_WARD { "WARD SHELL" }
+    else if id == U_SURGE { "SURGE COIL" }
+    else if id == U_TIDE { "TIDE CALL" }
+    else if id == U_LINE { "HARPOON LINE" }
+    else if id == U_CURVE { "VORTEX SPIN" }
+    else if id == U_PEARL { "PEARL BONUS" }
+    else { "UNKNOWN" }
+}
+
+// stats: how the host and the sim read the aggregate build
+pub fn paddle_speed(s: [f32]) -> f32 {
+    520.0 + 60.0 * upgrade_count(s, U_SPEED).to_f32()
+}
+
+pub fn paddle_h(s: [f32]) -> f32 {
+    96.0 + 26.0 * upgrade_count(s, U_SIZE).to_f32()
+}
+
+pub fn ball_speed(s: [f32]) -> f32 {
+    620.0 + 40.0 * upgrade_count(s, U_HEAVY).to_f32() + 40.0 * s[S_DEPTH]
+}
+
+// 0..1 fraction of weather force that still applies
+pub fn weather_susceptibility(s: [f32]) -> f32 {
+    let anchors: f32 = upgrade_count(s, U_ANCHOR).to_f32() * 0.18
+    let tides: f32 = upgrade_count(s, U_TIDE).to_f32() * 0.22
+    clampf(1.0 - anchors - tides, 0.15, 1.0)
+}
+
+pub fn wards(s: [f32]) -> f32 { upgrade_count(s, U_WARD).to_f32() }
+
+pub fn surge(s: [f32]) -> f32 { upgrade_count(s, U_SURGE).to_f32() }
+
+pub fn pearl_mult(s: [f32]) -> f32 {
+    1.0 + 0.35 * upgrade_count(s, U_PEARL).to_f32()
+}
+
+pub fn curve_power(s: [f32]) -> f32 {
+    26.0 * upgrade_count(s, U_CURVE).to_f32()
+}
+
+pub fn line_bonus(s: [f32]) -> f32 {
+    18.0 * upgrade_count(s, U_LINE).to_f32()
+}
+
+// Fill the three choice slots with distinct upgrade ids, avoiding one already maxed out.
+pub fn roll_choices(mut s: [f32], level: f32) {
+    let a: u32 = (next01(mut s, S_RNG) * 10.0).to_u32() % 10
+    let b: u32 = (next01(mut s, S_RNG) * 10.0).to_u32() % 10
+    let c: u32 = (next01(mut s, S_RNG) * 10.0).to_u32() % 10
+    let b2: u32 = b
+    if b2 == a { b2 = (b + 1) % 10 }
+    let c2: u32 = c
+    if c2 == a { c2 = (c + 1) % 10 }
+    if c2 == b2 { c2 = (c2 + 1) % 10 }
+    if c2 == a { c2 = (c2 + 1) % 10 }
+    s[S_CHOICE1] = a.to_f32()
+    s[S_CHOICE2] = b2.to_f32()
+    s[S_CHOICE3] = c2.to_f32()
+    s[S_LEVEL] = level
+}
+
+pub fn upgrade_desc(id: u32) -> str {
+    if id == U_SPEED { "+60 paddle speed." }
+    else if id == U_SIZE { "+26 paddle height." }
+    else if id == U_HEAVY { "+40 ball speed and heavier shots." }
+    else if id == U_ANCHOR { "Weather grips your paddle 18% less." }
+    else if id == U_WARD { "Each ward absorbs one point of damage." }
+    else if id == U_SURGE { "Every third return fires a surge burst." }
+    else if id == U_TIDE { "You ride currents: weather 22% weaker." }
+    else if id == U_LINE { "+18 rally score per return." }
+    else if id == U_CURVE { "Vortex spin bends your returns." }
+    else if id == U_PEARL { "Score gains +35%." }
+    else { "" }
+}

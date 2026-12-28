@@ -1,0 +1,10 @@
+/// PONG: ABYSSAL RALLY — an underwater roguelike pong written in Blood.
+/// Simulation core compiled to freestanding wasm32; the host renders it.
+Package {
+    name: "pongblood"
+    src: "."
+    entry: "pong.main"
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["pg_*"] }
+}

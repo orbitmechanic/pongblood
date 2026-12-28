@@ -1,0 +1,10 @@
+namespace pong;
+
+test "init and tick" {
+    let s: [f32; 64] = [0.0; 64]
+    pg_init(mut s, 12345)
+    assert s[S_PHASE] == PH_TITLE
+    assert s[S_LIVES] == 3.0
+    let ph: f32 = pg_tick(mut s, 1.0 / 60.0, 0.0, 1)
+    assert ph == PH_SERVE
+}

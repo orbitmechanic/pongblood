@@ -1,0 +1,79 @@
+namespace pong;
+
+// Weather ids: 0 clear, 1 rain, 2 storm, 3 current, 4 fog, 5 whirlpool
+pub const WX_CLEAR: f32 = 0.0
+pub const WX_RAIN: f32 = 1.0
+pub const WX_STORM: f32 = 2.0
+pub const WX_CURRENT: f32 = 3.0
+pub const WX_FOG: f32 = 4.0
+pub const WX_WHIRL: f32 = 5.0
+
+pub fn weather_name(w: f32) -> str {
+    if w == WX_RAIN { "ACID RAIN" }
+    else if w == WX_STORM { "THUNDERSTORM" }
+    else if w == WX_CURRENT { "RIPTIDE" }
+    else if w == WX_FOG { "ABYSSAL FOG" }
+    else if w == WX_WHIRL { "MAELSTROM" }
+    else { "STILL WATER" }
+}
+
+pub fn roll_weather(mut s: [f32], depth: f32) {
+    let r: f32 = next01(mut s, S_RNG)
+    let pick: f32 = if r < 0.34 { WX_RAIN }
+    else if r < 0.56 { WX_STORM }
+    else if r < 0.74 { WX_CURRENT }
+    else if r < 0.88 { WX_FOG }
+    else if r < 0.97 { WX_WHIRL }
+    else { WX_CLEAR }
+    s[S_WX] = pick
+    s[S_WX_T] = 0.0
+    s[S_WX_DUR] = 9.0 + depth * 0.7 + next01(mut s, S_RNG) * 5.0
+    s[S_WX_INT] = 0.5 + depth * 0.05
+    let ang: f32 = next01(mut s, S_RNG) * 6.28318
+    s[S_CUR_X] = std.f32.cos(ang) * 34.0
+    s[S_CUR_Y] = std.f32.sin(ang) * 26.0
+}
+
+// The impulse weather applies to a body at (x, y) this frame, written to out[0..2].
+pub fn weather_force(s: [f32], x: f32, y: f32, dt: f32, mut out: [f32]) {
+    let w: f32 = s[S_WX]
+    let k: f32 = s[S_WX_INT]
+    let t: f32 = s[S_T]
+    let fx: f32 = if w == WX_CURRENT {
+        let pulse: f32 = 0.7 + 0.3 * std.f32.sin(s[S_WX_T] * 1.7)
+        s[S_CUR_X] * k * pulse
+    } else if w == WX_WHIRL {
+        let dx: f32 = CX - x
+        let dy: f32 = CY - y
+        let d: f32 = std.f32.sqrt(dx * dx + dy * dy) + 24.0
+        (dx / d) * 90.0 * k - (dy / d) * 60.0 * k
+    } else if w == WX_STORM {
+        std.f32.sin(t * 5.3) * 30.0 * k
+    } else if w == WX_FOG {
+        std.f32.sin(t * 0.6 + y * 0.01) * 14.0
+    } else {
+        0.0
+    }
+    let fy: f32 = if w == WX_CURRENT {
+        let pulse2: f32 = 0.7 + 0.3 * std.f32.sin(s[S_WX_T] * 1.7)
+        s[S_CUR_Y] * k * pulse2
+    } else if w == WX_WHIRL {
+        let dx2: f32 = CX - x
+        let dy2: f32 = CY - y
+        let d2: f32 = std.f32.sqrt(dx2 * dx2 + dy2 * dy2) + 24.0
+        (dy2 / d2) * 90.0 * k + (dx2 / d2) * 60.0 * k
+    } else if w == WX_STORM {
+        std.f32.sin(t * 9.0) * 60.0 * k
+    } else if w == WX_RAIN {
+        12.0 * k
+    } else {
+        0.0
+    }
+    out[0] = fx * dt
+    out[1] = fy * dt
+}
+
+// 0..1 visual fog density for the renderer.
+pub fn fog_density(s: [f32]) -> f32 {
+    if s[S_WX] == WX_FOG { 0.55 + 0.25 * std.f32.sin(s[S_WX_T] * 0.8) } else { 0.12 }
+}

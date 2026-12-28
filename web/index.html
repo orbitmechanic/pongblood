@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>PONG: ABYSSAL RALLY — written in Blood</title>
+<meta name="description" content="Underwater roguelike Pong with weather, upgrades, and an adaptive rival. Simulation core written in the Blood programming language, compiled to WebAssembly.">
+<meta name="theme-color" content="#03111c">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Bangers&family=Orbitron:wght@500;700;900&family=Rajdhani:wght@500;600;700&family=Noto+Sans+JP:wght@700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="frame">
+  <canvas id="game" width="1280" height="720" aria-label="Pong: Abyssal Rally game canvas"></canvas>
+  <div id="loading"><div class="ring"></div><p>LOADING BLOOD CORE…</p></div>
+  <div id="crt" aria-hidden="true"></div>
+</div>
+<footer>
+  <span>SIM CORE: <b>Blood</b> → wasm32</span>
+  <span class="sep">/</span>
+  <span>PONG: ABYSSAL RALLY</span>
+  <span class="sep">/</span>
+  <a href="https://github.com/orbitmechanic/pongblood" target="_blank" rel="noopener">source ↗</a>
+</footer>
+<script type="module" src="game.js"></script>
+</body>
+</html>

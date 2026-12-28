@@ -1,0 +1,3 @@
+target/
+.b2-link-*/
+*.o

@@ -1,0 +1,267 @@
+namespace pong;
+
+// ── tuning ────────────────────────────────────────────────────────────────────
+priv const SERVE_DELAY: f32 = 1.1
+priv const POINT_DELAY: f32 = 1.3
+priv const LIVES_START: f32 = 3.0
+
+pub fn reset(mut s: [f32], seed: u32) {
+    for i in 0..s.len() { s[i] = 0.0 }
+    s[S_RNG] = std.f32.from_bits(if seed == 0 { 0x9e3779b9 } else { seed })
+    s[S_PHASE] = PH_TITLE
+    s[S_PHASE_T] = 0.0
+    s[S_LIVES] = LIVES_START
+    s[S_DEPTH] = 0.0
+    s[S_BEST] = 0.0
+    s[S_SCORE] = 0.0
+    s[S_BALL_R] = BALL_R
+    s[S_BALL_X] = CX
+    s[S_BALL_Y] = CY
+    s[S_SPEED] = 620.0
+    s[S_TARGET] = 7.0
+    s[S_LEVEL] = 1.0
+    s[S_TIER] = 1.0
+    s[S_PLY_Y] = CY
+    s[S_AI_Y] = CY
+    s[S_PLY_H] = paddle_h(s)
+    s[S_AI_H] = 96.0
+    s[S_WX] = WX_CLEAR
+    s[S_WX_DUR] = 9.0
+    s[S_WX_INT] = 0.5
+    ai_init(mut s)
+    roll_weather(mut s, 0.0)
+}
+
+pub fn start_run(mut s: [f32]) {
+    s[S_PHASE] = PH_SERVE
+    s[S_PHASE_T] = 0.0
+    s[S_LIVES] = LIVES_START
+    s[S_DEPTH] = 0.0
+    s[S_SCORE] = 0.0
+    s[S_RUN] = s[S_RUN] + 1.0
+    s[S_PTS_P] = 0.0
+    s[S_PTS_A] = 0.0
+    s[S_LEVEL] = 1.0
+    s[S_TARGET] = 5.0
+    s[S_BEST] = 0.0
+    serve(mut s, 1.0)
+}
+
+priv fn serve(mut s: [f32], dir: f32) {
+    s[S_BALL_X] = CX
+    s[S_BALL_Y] = CY + (next01(mut s, S_RNG) - 0.5) * 160.0
+    let ang: f32 = (next01(mut s, S_RNG) - 0.5) * 0.9
+    let sp: f32 = ball_speed(s)
+    s[S_BALL_VX] = dir * sp * std.f32.cos(ang)
+    s[S_BALL_VY] = sp * std.f32.sin(ang)
+    s[S_SPIN] = 0.0
+    s[S_RALLY] = 0.0
+    s[S_LAST_HIT] = 0.0
+    s[S_PHASE] = PH_SERVE
+    s[S_PHASE_T] = 0.0
+}
+
+pub fn tick(mut s: [f32], dt: f32, input: f32, action: u32) -> f32 {
+    let d: f32 = clampf(dt, 0.0, 0.05)
+    s[S_T] = s[S_T] + d
+    s[S_PHASE_T] = s[S_PHASE_T] + d
+
+    // ── weather clock runs in every phase ────────────────────────────────────
+    s[S_WX_T] = s[S_WX_T] + d
+    if s[S_WX_T] > s[S_WX_DUR] {
+        roll_weather(mut s, s[S_DEPTH])
+    }
+
+    let ph: f32 = s[S_PHASE]
+
+    if ph == PH_TITLE {
+        // gentle attract-mode motion
+        s[S_PLY_Y] = CY + std.f32.sin(s[S_T] * 1.3) * 140.0
+        s[S_AI_Y] = CY + std.f32.sin(s[S_T] * 1.1 + 2.0) * 140.0
+        if action == 1 {
+            start_run(mut s)
+        }
+        return s[S_PHASE]
+    }
+
+    if ph == PH_OVER {
+        if action == 1 {
+            start_run(mut s)
+        }
+        return s[S_PHASE]
+    }
+
+    if ph == PH_CHOICE {
+        if action >= 2 && action <= 4 {
+            let pick: u64 = S_CHOICE1 + (action - 2).to_u64()
+            let id: u32 = s[pick].to_u32()
+            upgrade_add(mut s, id)
+            if id == U_WARD { s[S_SHIELD] = s[S_SHIELD] + 1.0 }
+            s[S_PLY_H] = paddle_h(s)
+            s[S_PHASE] = PH_SERVE
+            s[S_PHASE_T] = 0.0
+            serve(mut s, 1.0)
+        }
+        return s[S_PHASE]
+    }
+
+    // ── player paddle ─────────────────────────────────────────────────────────
+    let pvy: f32 = input * paddle_speed(s)
+    s[S_PLY_VY] = pvy
+    let half: f32 = s[S_PLY_H] * 0.5
+    let py: f32 = s[S_PLY_Y] + pvy * d
+    // weather nudges the player's paddle too, unless anchored
+    let wf: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    weather_force(s, PAD_X, py, d, mut wf)
+    let sus: f32 = weather_susceptibility(s)
+    py = py + wf[1] * sus * 0.5
+    s[S_PLY_Y] = clampf(py, half, H - half)
+
+    // ── serve countdown ──────────────────────────────────────────────────────
+    if ph == PH_SERVE {
+        if s[S_PHASE_T] >= SERVE_DELAY {
+            s[S_PHASE] = PH_PLAY
+            s[S_PHASE_T] = 0.0
+        }
+        s[S_AI_H] = ai_paddle_h(s)
+        let h2: f32 = s[S_AI_H] * 0.5
+        s[S_AI_Y] = clampf(s[S_AI_Y] + (CY - s[S_AI_Y]) * clampf(d * 2.0, 0.0, 1.0), h2, H - h2)
+        return s[S_PHASE]
+    }
+
+    if ph == PH_POINT {
+        if s[S_PHASE_T] >= POINT_DELAY {
+            if s[S_LIVES] <= 0.0 {
+                s[S_PHASE] = PH_OVER
+                s[S_PHASE_T] = 0.0
+            } else {
+                roll_choices(mut s, s[S_LEVEL])
+                s[S_PHASE] = PH_CHOICE
+                s[S_PHASE_T] = 0.0
+            }
+        }
+        return s[S_PHASE]
+    }
+
+    // ── PH_PLAY ───────────────────────────────────────────────────────────────
+    s[S_AI_H] = ai_paddle_h(s)
+    ai_think(mut s, d)
+
+    let bx: f32 = s[S_BALL_X]
+    let by: f32 = s[S_BALL_Y]
+    let vx: f32 = s[S_BALL_VX]
+    let vy: f32 = s[S_BALL_VY]
+    let r: f32 = s[S_BALL_R]
+
+    // weather on the ball
+    weather_force(s, bx, by, d, mut wf)
+    let wscale: f32 = sus
+    vx = vx + wf[0] * wscale * 1.4
+    vy = vy + wf[1] * wscale * 1.4
+
+    // spin drifts the ball continuously
+    vx = vx + s[S_SPIN] * sin01(s[S_T]) * d
+
+    // paddle deflection: the paddle's velocity and the hit offset curve the shot
+    let pw_top: f32 = s[S_PLY_Y] - half
+    let pw_bot: f32 = s[S_PLY_Y] + half
+    if vx < 0.0 && bx - r <= PAD_X + PAD_HW && bx - r >= PAD_X - 6.0 && by + r >= pw_top && by - r <= pw_bot {
+        let off: f32 = (by - s[S_PLY_Y]) / (half + 0.001)
+        let sp: f32 = std.f32.sqrt(vx * vx + vy * vy) * 1.025
+        let ang: f32 = off * 1.05 + clampf(s[S_PLY_VY] * 0.0006, -0.5, 0.5)
+        vx = sp * std.f32.cos(ang) * 0.5
+        let newvx: f32 = std.f32.abs(sp * std.f32.cos(ang))
+        vx = newvx
+        vy = sp * std.f32.sin(ang)
+        s[S_SPIN] = s[S_SPIN] + (off * 20.0 + s[S_PLY_VY] * 0.02)
+        bx = PAD_X + PAD_HW + r + 0.5
+        s[S_RALLY] = s[S_RALLY] + 1.0
+        s[S_HITS] = s[S_HITS] + 1.0
+        s[S_LAST_HIT] = 1.0
+        // surge: a paddle hit charges a burst that shoves the ball harder
+        if surge(s) > 0.0 && s[S_RALLY].to_u32() % 3 == 0 {
+            vx = vx * 1.06
+            vy = vy * 1.06
+        }
+    }
+
+    // AI paddle
+    let ah: f32 = s[S_AI_H]
+    let a_top: f32 = s[S_AI_Y] - ah * 0.5
+    let a_bot: f32 = s[S_AI_Y] + ah * 0.5
+    if vx > 0.0 && bx + r >= AI_X - PAD_HW && bx + r <= AI_X + 14.0 && by + r >= a_top && by - r <= a_bot {
+        let off2: f32 = (by - s[S_AI_Y]) / (ah * 0.5 + 0.001)
+        let sp2: f32 = std.f32.sqrt(vx * vx + vy * vy) * 1.02
+        // the rival aims away from where the player is standing
+        let aim: f32 = clampf(off2 * 0.8 + (CY - s[S_PLY_Y]) / H * 0.9, -1.0, 1.0)
+        let ang2: f32 = aim * 0.85
+        vx = -std.f32.abs(sp2 * std.f32.cos(ang2))
+        vy = sp2 * std.f32.sin(ang2)
+        s[S_RALLY] = s[S_RALLY] + 1.0
+        bx = AI_X - PAD_HW - r - 0.5
+        s[S_LAST_HIT] = 2.0
+    }
+
+    // integrate
+    bx = bx + vx * d
+    by = by + vy * d
+
+    // top and bottom walls
+    if by - r < 0.0 {
+        by = r
+        vy = std.f32.abs(vy) * 0.98
+        s[S_LAST_HIT] = 3.0
+    }
+    if by + r > H {
+        by = H - r
+        vy = -std.f32.abs(vy) * 0.98
+        s[S_LAST_HIT] = 3.0
+    }
+
+    s[S_BALL_X] = bx
+    s[S_BALL_Y] = by
+    s[S_BALL_VX] = vx
+    s[S_BALL_VY] = vy
+
+    // ── scoring ───────────────────────────────────────────────────────────────
+    if bx + r < 0.0 {
+        // the rival scored
+        s[S_PTS_A] = s[S_PTS_A] + 1.0
+        s[S_BEST] = maxf(s[S_BEST], s[S_RALLY])
+        if s[S_SHIELD] >= 1.0 {
+            // a ward shell takes the hit instead of a life
+            s[S_SHIELD] = s[S_SHIELD] - 1.0
+            s[S_PHASE] = PH_SERVE
+            s[S_PHASE_T] = 0.0
+            serve(mut s, 1.0)
+            return s[S_PHASE]
+        }
+        s[S_LIVES] = s[S_LIVES] - 1.0
+        ai_adapt(mut s, false, s[S_RALLY])
+        s[S_PHASE] = PH_POINT
+        s[S_PHASE_T] = 0.0
+        if s[S_LIVES] > 0.0 {
+            s[S_PHASE] = PH_SERVE
+            s[S_PHASE_T] = 0.0
+            serve(mut s, 1.0)
+        }
+        return s[S_PHASE]
+    }
+    if bx - r > W {
+        // the player scored a point
+        s[S_PTS_P] = s[S_PTS_P] + 1.0
+        s[S_DEPTH] = s[S_DEPTH] + 1.0
+        s[S_BEST] = maxf(s[S_BEST], s[S_RALLY])
+        let gain: f32 = (100.0 + s[S_RALLY] * 12.0 + s[S_DEPTH] * 25.0) * pearl_mult(s)
+        s[S_SCORE] = s[S_SCORE] + gain
+        ai_adapt(mut s, true, s[S_RALLY])
+        s[S_PHASE] = PH_POINT
+        s[S_PHASE_T] = 0.0
+        return s[S_PHASE]
+    }
+
+    s[S_PHASE]
+}
+
+priv fn maxf(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+priv fn sin01(t: f32) -> f32 { std.f32.sin(t * 3.1) }

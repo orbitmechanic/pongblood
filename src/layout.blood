@@ -1,0 +1,72 @@
+namespace pong;
+
+// ── arena (world units: 1280 x 720) ───────────────────────────────────────────
+pub const W: f32 = 1280.0
+pub const H: f32 = 720.0
+pub const CX: f32 = 640.0
+pub const CY: f32 = 360.0
+pub const PAD_X: f32 = 64.0
+pub const PAD_HW: f32 = 9.0
+pub const AI_X: f32 = 1216.0
+pub const BALL_R: f32 = 12.0
+
+// ── state slots (a flat f32 array; the host reads these to draw) ──────────────
+pub const S_T: u64 = 0
+pub const S_PHASE: u64 = 1
+pub const S_PHASE_T: u64 = 2
+pub const S_RNG: u64 = 3
+pub const S_PLY_Y: u64 = 4
+pub const S_AI_Y: u64 = 5
+pub const S_PLY_VY: u64 = 6
+pub const S_AI_VY: u64 = 7
+pub const S_PLY_H: u64 = 8
+pub const S_AI_H: u64 = 9
+pub const S_BALL_X: u64 = 10
+pub const S_BALL_Y: u64 = 11
+pub const S_BALL_VX: u64 = 12
+pub const S_BALL_VY: u64 = 13
+pub const S_BALL_R: u64 = 14
+pub const S_SPIN: u64 = 15
+pub const S_PTS_P: u64 = 16
+pub const S_PTS_A: u64 = 17
+pub const S_RALLY: u64 = 18
+pub const S_BEST: u64 = 19
+pub const S_LIVES: u64 = 20
+pub const S_DEPTH: u64 = 21
+pub const S_TARGET: u64 = 22
+pub const S_AI_SKILL: u64 = 23
+pub const S_AI_RT: u64 = 24
+pub const S_AI_TGT: u64 = 25
+pub const S_AI_ERR: u64 = 26
+pub const S_WX: u64 = 27
+pub const S_WX_T: u64 = 28
+pub const S_WX_DUR: u64 = 29
+pub const S_WX_INT: u64 = 30
+pub const S_CUR_X: u64 = 31
+pub const S_CUR_Y: u64 = 32
+pub const S_SCORE: u64 = 37
+pub const S_SHIELD: u64 = 38
+pub const S_SPEED: u64 = 39
+pub const S_LAST_HIT: u64 = 40
+pub const S_BANNER_T: u64 = 42
+pub const S_HITS: u64 = 43
+pub const S_WINS: u64 = 44
+pub const S_AI_FLAG: u64 = 45
+pub const S_UP_BASE: u64 = 46
+pub const S_CHOICE1: u64 = 56
+pub const S_CHOICE2: u64 = 57
+pub const S_CHOICE3: u64 = 58
+pub const S_TIER: u64 = 59
+pub const S_LEVEL: u64 = 60
+pub const S_XP: u64 = 61
+pub const S_RUN: u64 = 62
+pub const S_GM: u64 = 63
+pub const S_N: u64 = 64
+
+// phases
+pub const PH_TITLE: f32 = 0.0
+pub const PH_SERVE: f32 = 1.0
+pub const PH_PLAY: f32 = 2.0
+pub const PH_POINT: f32 = 3.0
+pub const PH_CHOICE: f32 = 4.0
+pub const PH_OVER: f32 = 5.0

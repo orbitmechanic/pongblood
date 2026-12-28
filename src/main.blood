@@ -1,0 +1,44 @@
+namespace pong;
+
+pub fn main() -> u8 { 0 }
+
+@export("pg_init")
+pub fn pg_init(mut s: [f32], seed: u32) -> f32 {
+    reset(mut s, seed)
+    s[S_PHASE]
+}
+
+@export("pg_tick")
+pub fn pg_tick(mut s: [f32], dt: f32, input: f32, action: u32) -> f32 {
+    tick(mut s, dt, input, action)
+}
+
+@export("pg_up_name")
+pub fn pg_up_name(id: u32, mut out: [u8]) -> u32 {
+    let src: str = upgrade_name(id)
+    copy_str(src, mut out)
+}
+
+@export("pg_wx_name")
+pub fn pg_wx_name(id: u32, mut out: [u8]) -> u32 {
+    let src: str = weather_name(id.to_f32())
+    copy_str(src, mut out)
+}
+
+@export("pg_skill_label")
+pub fn pg_skill_label(s: [f32], mut out: [u8]) -> u32 {
+    copy_str(ai_skill_label(s), mut out)
+}
+
+@export("pg_up_desc")
+pub fn pg_up_desc(id: u32, mut out: [u8]) -> u32 {
+    copy_str(upgrade_desc(id), mut out)
+}
+
+priv fn copy_str(src: str, mut out: [u8]) -> u32 {
+    let n: u64 = src.len()
+    let cap: u64 = out.len()
+    let m: u64 = if n < cap { n } else { cap }
+    for i in 0..m { out[i] = src.byte(i) }
+    m.to_u32()
+}

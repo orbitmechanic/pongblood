@@ -1,0 +1,107 @@
+namespace pong;
+
+// The rival: an adaptive opponent. Skill drifts with the player's results, the
+// reaction delay and aim error are both functions of that skill, and it reads
+// the incoming ball with a simple linear prediction.
+
+pub fn ai_init(mut s: [f32]) {
+    s[S_AI_SKILL] = 0.45
+    s[S_AI_RT] = 0.0
+    s[S_AI_TGT] = CY
+    s[S_AI_ERR] = 0.0
+    s[S_AI_FLAG] = 0.0
+}
+
+// Predict where the ball will cross the AI's paddle plane, with wall bounces folded in.
+pub fn predict_cross_y(s: [f32]) -> f32 {
+    let vx: f32 = s[S_BALL_VX]
+    if vx <= 40.0 { return CY }
+    let bx: f32 = s[S_BALL_X]
+    let by: f32 = s[S_BALL_Y]
+    let vy: f32 = s[S_BALL_VY]
+    let dx: f32 = AI_X - bx
+    let t: f32 = dx / vx
+    let y: f32 = by + vy * t
+    // fold into the arena: wall bounces happen at the ball's radius
+    let top: f32 = BALL_R + 6.0
+    let bot: f32 = H - BALL_R - 6.0
+    let span: f32 = bot - top
+    let rel: f32 = y - top
+    rel = rel % (2.0 * span)
+    if rel < 0.0 { rel += 2.0 * span }
+    y = if rel > span { 2.0 * span - rel } else { rel } + top
+    y
+}
+
+// Called each frame while the ball is live. dt in seconds.
+pub fn ai_think(mut s: [f32], dt: f32) {
+    let skill: f32 = clampf(s[S_AI_SKILL], 0.0, 1.0)
+    let vx: f32 = s[S_BALL_VX]
+
+    // One aim error per approach: decided when the ball starts coming at the
+    // rival, and held until the ball turns back. This is what makes a weaker
+    // rival genuinely miss rather than hunt the ball down.
+    if vx > 0.0 {
+        if s[S_AI_FLAG] < 0.5 {
+            s[S_AI_FLAG] = 1.0
+            let span: f32 = (1.0 - skill) * 150.0
+            s[S_AI_ERR] = (next01(mut s, S_RNG) - 0.5) * 2.0 * span
+            s[S_AI_RT] = 0.0
+        }
+    } else {
+        s[S_AI_FLAG] = 0.0
+    }
+
+    // reaction delay: a weak rival only re-reads the ball late
+    let rt: f32 = lerp(0.30, 0.02, skill)
+    s[S_AI_RT] = s[S_AI_RT] - dt
+    if s[S_AI_RT] <= 0.0 {
+        s[S_AI_RT] = rt
+        let tgt: f32 = CY
+        if vx > 0.0 {
+            tgt = predict_cross_y(s) + s[S_AI_ERR]
+        } else {
+            // drift home between shots; weak rivals sit nearer the middle
+            tgt = lerp(s[S_AI_Y], CY, 0.25)
+        }
+        s[S_AI_TGT] = clampf(tgt, 30.0, H - 30.0)
+    }
+
+    // move toward the target at a speed that grows with skill
+    let max_v: f32 = lerp(300.0, 660.0, skill)
+    let y: f32 = s[S_AI_Y]
+    let d: f32 = s[S_AI_TGT] - y
+    let want: f32 = clampf(d * 9.0, -max_v, max_v)
+    let vy: f32 = s[S_AI_VY] + (want - s[S_AI_VY]) * clampf(dt * 14.0, 0.0, 1.0)
+    s[S_AI_VY] = vy
+    s[S_AI_Y] = clampf(y + vy * dt, s[S_AI_H] * 0.5, H - s[S_AI_H] * 0.5)
+}
+
+// After a point resolves: did the player do well? `player_won` true when the
+// player took the point. The rival gets tougher when the player is winning,
+// and eases off when the player is losing.
+pub fn ai_adapt(mut s: [f32], player_won: bool, rally: f32) {
+    let skill: f32 = s[S_AI_SKILL]
+    let delta: f32 = if player_won {
+        0.045 + rally * 0.0015
+    } else {
+        -(0.045 + rally * 0.0012)
+    }
+    s[S_AI_SKILL] = clampf(skill + delta, 0.08, 0.97)
+}
+
+// The rival's paddle height tracks its own skill a little.
+pub fn ai_paddle_h(s: [f32]) -> f32 {
+    96.0 + (s[S_AI_SKILL] - 0.45) * 56.0
+}
+
+pub fn ai_skill_label(s: [f32]) -> str {
+    let k: f32 = s[S_AI_SKILL]
+    if k < 0.25 { "LULLED" }
+    else if k < 0.45 { "PATIENT" }
+    else if k < 0.62 { "HUNTING" }
+    else if k < 0.8 { "RELENTLESS" }
+    else { "APEX" }
+}
+
+priv fn lerp(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
