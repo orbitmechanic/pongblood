@@ -8,21 +8,31 @@ pub fn pg_init(mut s: [f32], seed: u32) -> f32 {
     s[S_PHASE]
 }
 
+/// Tick the sim. `fl` is the fluid heightfield buffer of fluid_len() f32s.
 @export("pg_tick")
-pub fn pg_tick(mut s: [f32], dt: f32, input: f32, action: u32) -> f32 {
-    tick(mut s, dt, input, action)
+pub fn pg_tick(mut s: [f32], mut fl: [f32], dt: f32, input: f32, action: u32) -> f32 {
+    tick(mut s, mut fl, dt, input, action)
+}
+
+@export("pg_fluid_len")
+pub fn pg_fluid_len() -> u32 {
+    fluid_len().to_u32()
+}
+
+@export("pg_fluid_clear")
+pub fn pg_fluid_clear(mut fl: [f32]) -> u32 {
+    fluid_clear(mut fl)
+    0
 }
 
 @export("pg_up_name")
 pub fn pg_up_name(id: u32, mut out: [u8]) -> u32 {
-    let src: str = upgrade_name(id)
-    copy_str(src, mut out)
+    copy_str(upgrade_name(id), mut out)
 }
 
 @export("pg_wx_name")
 pub fn pg_wx_name(id: u32, mut out: [u8]) -> u32 {
-    let src: str = weather_name(id.to_f32())
-    copy_str(src, mut out)
+    copy_str(weather_name(id.to_f32()), mut out)
 }
 
 @export("pg_skill_label")

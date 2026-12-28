@@ -1,10 +1,12 @@
 // PONG: ABYSSAL RALLY — renderer.
-// The whole simulation lives in pong.wasm, compiled from Blood (see ../src).
-// This file only reads the flat f32 state array and draws it.
+// The simulation lives in pong.wasm, compiled from Blood (see ../src):
+//   state  = a flat f32 array of 64 slots (src/layout.blood)
+//   fluid  = a 96x48 wave height field (src/fluid.blood), the water surface
+// This file reads both and draws them with Canvas 2D.
 
 const W = 1280, H = 720;
+const GW = 160, GH = 90;         // fluid grid (must match src/fluid.blood)
 
-// slot indices (must match src/layout.blood)
 const K = {
   T: 0, PHASE: 1, PHASE_T: 2, RNG: 3,
   PLY_Y: 4, AI_Y: 5, PLY_VY: 6, AI_VY: 7, PLY_H: 8, AI_H: 9,
@@ -12,6 +14,7 @@ const K = {
   PTS_P: 16, PTS_A: 17, RALLY: 18, BEST: 19, LIVES: 20, DEPTH: 21,
   TARGET: 22, AI_SKILL: 23, AI_RT: 24, AI_TGT: 25, AI_ERR: 26,
   WX: 27, WX_T: 28, WX_DUR: 29, WX_INT: 30, CUR_X: 31, CUR_Y: 32,
+  RAIN_T: 33, FEED: 34,
   SCORE: 37, SHIELD: 38, SPEED: 39, LAST_HIT: 40, BANNER_T: 42,
   HITS: 43, WINS: 44, AI_FLAG: 45, UP: 46,
   C1: 56, C2: 57, C3: 58, TIER: 59, LEVEL: 60, XP: 61, RUN: 62, GM: 63,
@@ -28,34 +31,42 @@ const WX_LABEL = ["STILL WATER","ACID RAIN","THUNDERSTORM","RIPTIDE","ABYSSAL FO
 const canvas = document.getElementById("game");
 const ctx = canvas.getContext("2d", { alpha: false });
 
-let wasm = null, statePtr = 0, strPtr = 0, st = null;
+// the water surface is rendered small and scaled up — soft, cheap, and it is
+// exactly the resolution the simulation integrates at
+const surf = document.createElement("canvas");
+surf.width = GW; surf.height = GH;
+const sctx = surf.getContext("2d");
+const surfImg = sctx.createImageData(GW, GH);
+
+let wasm = null;
+let statePtr = 0, strPtr = 0, fluidPtr = 0, fluidLen = 0;
+let st = null, fl = null;
 let pendingAction = 0;
 let keys = {};
-let pointerY = null;          // canvas-space pointer target for the paddle
+let pointerY = null;
+let wheelY = 0;                  // scroll-wheel driven target, in canvas units
+let wheelActive = 0;
 let lastHit = 0, shake = 0, flash = 0, lightning = 0;
 let trail = [];
 let sparks = [];
-let bubbles = [];
-let plankton = [];
-let fishes = [];
+let glints = [];
 let time = 0;
 let audio = null;
 
 const rnd = (a, b) => a + Math.random() * (b - a);
 
-// ── wasm string helper ───────────────────────────────────────────────────────
+// ── wasm helpers ─────────────────────────────────────────────────────────────
 const dec = new TextDecoder();
 function str0(fn, ...args) {
   const n = wasm[fn](...args) >>> 0;
   const bytes = new Uint8Array(wasm.memory.buffer, strPtr, n);
   return dec.decode(bytes);
 }
-const upName = (i) => str0("pg_up_name", i, strPtr, 255);
 const upDesc = (i) => str0("pg_up_desc", i, strPtr, 255);
 const wxName = (i) => str0("pg_wx_name", i, strPtr, 255);
 const skillLabel = () => str0("pg_skill_label", statePtr, 64, strPtr, 64);
 
-// ── audio (tiny synth) ───────────────────────────────────────────────────────
+// ── audio ────────────────────────────────────────────────────────────────────
 function beep(freq, dur, type = "square", vol = 0.05) {
   if (!audio) return;
   try {
@@ -78,22 +89,27 @@ async function boot() {
   const bytes = await res.arrayBuffer();
   const { instance } = await WebAssembly.instantiate(bytes, {});
   wasm = instance.exports;
+
   statePtr = wasm.blood_alloc(64 * 4, 4) >>> 0;
   strPtr = wasm.blood_alloc(256, 1) >>> 0;
+  fluidLen = wasm.pg_fluid_len() >>> 0;
+  fluidPtr = wasm.blood_alloc(fluidLen * 4, 4) >>> 0;
+
   st = new Float32Array(wasm.memory.buffer, statePtr, 64);
+  fl = new Float32Array(wasm.memory.buffer, fluidPtr, fluidLen);
+
   wasm.pg_init(statePtr, 64, (Math.random() * 0xffffffff) >>> 0);
-  seedAmbient();
+  wasm.pg_fluid_clear(fluidPtr, fluidLen);
+  seedGlints();
+
   const lo = document.getElementById("loading");
   if (location.search.includes("shot")) lo.remove(); else { lo.classList.add("hide"); setTimeout(() => lo.remove(), 900); }
   requestAnimationFrame(loop);
 }
 
-function seedAmbient() {
-  for (let i = 0; i < 70; i++) bubbles.push({ x: rnd(0, W), y: rnd(0, H), r: rnd(1.5, 6), vy: rnd(18, 70), ph: rnd(0, 6.28), sp: rnd(0.4, 1.5) });
-  for (let i = 0; i < 130; i++) plankton.push({ x: rnd(0, W), y: rnd(0, H), r: rnd(0.4, 1.7), ph: rnd(0, 6.28), sp: rnd(2, 12) });
-  for (let i = 0; i < 7; i++) fishes.push(newFish(true));
+function seedGlints() {
+  for (let i = 0; i < 160; i++) glints.push({ x: rnd(0, W), y: rnd(0, H), s: rnd(0.6, 2.4), ph: rnd(0, 6.28), sp: rnd(0.5, 2.5) });
 }
-function newFish(any) { return { x: any ? rnd(0, W) : -80, y: rnd(80, H - 120), v: rnd(20, 70) * (Math.random() < 0.5 ? 1 : -1), s: rnd(0.5, 1.5), ph: rnd(0, 6.28), hue: rnd(170, 210) }; }
 
 // ── input ────────────────────────────────────────────────────────────────────
 window.addEventListener("keydown", (e) => {
@@ -110,17 +126,15 @@ window.addEventListener("keyup", (e) => { keys[e.key] = false; });
 
 function canvasPoint(ev) {
   const r = canvas.getBoundingClientRect();
-  const cx = (ev.clientX - r.left) * (W / r.width);
-  const cy = (ev.clientY - r.top) * (H / r.height);
-  return { x: cx, y: cy };
+  return { x: (ev.clientX - r.left) * (W / r.width), y: (ev.clientY - r.top) * (H / r.height) };
 }
+
 canvas.addEventListener("pointerdown", (ev) => {
   initAudio();
   const p = canvasPoint(ev);
-  pointerY = p.y;
+  pointerY = p.y; wheelY = p.y;
   const ph = st ? st[K.PHASE] : 0;
   if (ph === PH_CHOICE) {
-    // cards: three columns between x 160..1120
     const idx = p.x < 480 ? 0 : (p.x < 800 ? 1 : 2);
     pendingAction = 2 + idx;
   } else {
@@ -129,11 +143,22 @@ canvas.addEventListener("pointerdown", (ev) => {
   canvas.setPointerCapture?.(ev.pointerId);
 });
 canvas.addEventListener("pointermove", (ev) => {
-  if (ev.pressure === 0 && ev.pointerType === "mouse" && !ev.buttons) return; // ignore hover
+  if (ev.pressure === 0 && ev.pointerType === "mouse" && !ev.buttons) return;
   const p = canvasPoint(ev);
-  pointerY = p.y;
+  pointerY = p.y; wheelY = p.y;
 });
 canvas.addEventListener("pointerup", () => { pointerY = null; });
+
+// Scroll wheel drives the paddle. One notch is a fixed slice of the arena, so
+// the feel does not depend on how many wheel events the device fires.
+canvas.addEventListener("wheel", (ev) => {
+  ev.preventDefault();
+  initAudio();
+  const unit = ev.deltaMode === 1 ? ev.deltaY * 32 : (ev.deltaMode === 2 ? ev.deltaY * H : ev.deltaY);
+  wheelY = Math.max(0, Math.min(H, wheelY + unit * 0.9));
+  wheelActive = 1.0;
+  pointerY = wheelY;
+}, { passive: false });
 
 // ── main loop ────────────────────────────────────────────────────────────────
 let last = performance.now();
@@ -143,7 +168,6 @@ function loop(now) {
   const dt = Math.min(0.05, Math.max(0.0001, dtRaw));
   time += dt;
 
-  // input
   let input = 0;
   if (keys["ArrowUp"] || keys["w"] || keys["W"]) input -= 1;
   if (keys["ArrowDown"] || keys["s"] || keys["S"]) input += 1;
@@ -151,6 +175,8 @@ function loop(now) {
     const py = st[K.PLY_Y];
     input = Math.max(-1, Math.min(1, (pointerY - py) / 48));
   }
+  wheelActive = Math.max(0, wheelActive - dt * 1.4);
+
   let action = pendingAction;
   pendingAction = 0;
   if (window.__auto && st) {
@@ -161,9 +187,8 @@ function loop(now) {
     input = Math.max(-1, Math.min(1, dy / 40)) || input;
   }
 
-  const ph = wasm.pg_tick(statePtr, 64, dt, input, action);
+  const ph = wasm.pg_tick(statePtr, 64, fluidPtr, fluidLen, dt, input, action);
 
-  // hit feedback
   const hit = st[K.LAST_HIT];
   if (hit !== lastHit) {
     if (hit === 1) { shake = 6; beep(520, 0.07, "square", 0.05); burst(st[K.BALL_X], st[K.BALL_Y], "#7ff4ff"); }
@@ -171,7 +196,6 @@ function loop(now) {
     else if (hit === 3) { shake = 3; beep(700, 0.04, "triangle", 0.03); burst(st[K.BALL_X], st[K.BALL_Y], "#ffe17a", 10); }
     lastHit = hit;
   }
-  // score flash
   const scoreNow = st[K.SCORE];
   if (scoreNow > (loop._lastScore || 0)) { flash = 0.35; beep(880, 0.14, "square", 0.05); }
   loop._lastScore = scoreNow;
@@ -189,32 +213,17 @@ function burst(x, y, color, n = 18) {
 }
 
 function updateParticles(dt) {
-  for (const b of bubbles) {
-    b.y -= b.vy * dt; b.x += Math.sin(time * b.sp + b.ph) * 14 * dt;
-    if (b.y < -10) { b.y = H + 10; b.x = rnd(0, W); }
-  }
-  for (const p of plankton) {
-    p.x += Math.cos(time * 0.4 + p.ph) * p.sp * dt;
-    p.y += Math.sin(time * 0.5 + p.ph) * p.sp * dt;
-    if (p.x < -5) p.x = W + 5; if (p.x > W + 5) p.x = -5;
-    if (p.y < -5) p.y = H + 5; if (p.y > H + 5) p.y = -5;
-  }
-  for (const f of fishes) {
-    f.x += f.v * dt; f.y += Math.sin(time * 0.6 + f.ph) * 8 * dt;
-    if (f.v > 0 && f.x > W + 100) Object.assign(f, newFish(false));
-    if (f.v < 0 && f.x < -100) { Object.assign(f, newFish(false)); f.x = W + 80; f.v = -Math.abs(f.v); }
+  for (const g of glints) {
+    g.ph += dt * g.sp;
+    if (g.ph > 6.28) { g.ph -= 6.28; g.x = rnd(0, W); g.y = rnd(0, H); }
   }
   for (let i = sparks.length - 1; i >= 0; i--) {
     const s = sparks[i];
     s.x += s.vx * dt; s.y += s.vy * dt; s.vx *= 0.96; s.vy *= 0.96; s.life -= dt;
     if (s.life <= 0) sparks.splice(i, 1);
   }
-  // ball trail
-  if (st[K.PHASE] === PH_PLAY) {
-    trail.push({ x: st[K.BALL_X], y: st[K.BALL_Y], life: 0.35 });
-  }
+  if (st[K.PHASE] === PH_PLAY) trail.push({ x: st[K.BALL_X], y: st[K.BALL_Y], life: 0.42 });
   for (let i = trail.length - 1; i >= 0; i--) { trail[i].life -= dt; if (trail[i].life <= 0) trail.splice(i, 1); }
-
   shake = Math.max(0, shake - dt * 26);
   flash = Math.max(0, flash - dt * 2.4);
   lightning = Math.max(0, lightning - dt * 2.2);
@@ -234,125 +243,146 @@ function glowText(text, x, y, font, fill, glow, blur = 18, align = "center") {
   ctx.fillText(text, x, y); ctx.shadowBlur = 0;
 }
 
-// ── background ───────────────────────────────────────────────────────────────
-function drawSea(t) {
+// ── the water surface: heightfield → shaded pixels ───────────────────────────
+// Every frame reads the 96x48 height field the Blood sim integrates and turns it
+// into a normal-mapped, sun-lit patch of moving water. Light direction is from
+// the upper left, so the swell reads as a real surface, not a texture.
+function paintSurface(t) {
+  const d = surfImg.data;
+  const n = GW * GH;
+  const warm = st ? (st[K.WX] === 2 ? 0.55 : 1.0) : 1.0;
+  for (let i = 0; i < n; i++) {
+    const h = fl[i];
+    const x = i % GW, y = (i / GW) | 0;
+    const hl = x > 0 ? fl[i - 1] : 0;
+    const hr = x < GW - 1 ? fl[i + 1] : 0;
+    const hu = y > 0 ? fl[i - GW] : 0;
+    const hd = y < GH - 1 ? fl[i + GW] : 0;
+    // slope of the surface: a bigger gain makes the swell read at this scale
+    const dx = (hr - hl) * 26.0;
+    const dy = (hd - hu) * 26.0;
+
+    const nx = -dx, ny = -dy, nz = 1;
+    const inv = 1 / Math.sqrt(nx * nx + ny * ny + 1);
+    const nxn = nx * inv, nyn = ny * inv, nzn = nz * inv;
+
+    // key light low and to the upper left (a sun near the horizon)
+    const lx = -0.52, ly = -0.62, lz = 0.58;
+    const diff = Math.max(0, nxn * lx + nyn * ly + nzn * lz);
+
+    // half vector for a tight specular
+    const hxv = lx, hyv = ly, hzv = lz + 1;
+    const hlen = Math.sqrt(hxv * hxv + hyv * hyv + hzv * hzv);
+    const ndh = Math.max(0, (nxn * hxv + nyn * hyv + nzn * hzv) / hlen);
+    const spec = Math.pow(ndh, 16) * 1.6;
+
+    // water body: near-black troughs, teal mid, bright cyan-green crest
+    const lum = diff * diff;
+    let r = 2 + 70 * lum * warm;
+    let g = 14 + 175 * lum;
+    let b = 30 + 205 * lum;
+
+    // foam where the surface breaks
+    const steep = Math.min(1, Math.max(0, (Math.abs(dx) + Math.abs(dy)) - 0.9) * 0.45);
+    r += 240 * steep; g += 245 * steep; b += 245 * steep;
+
+    // specular crest light
+    r += 255 * spec; g += 250 * spec; b += 235 * spec;
+
+    const p = i * 4;
+    d[p] = Math.max(0, Math.min(255, r));
+    d[p + 1] = Math.max(0, Math.min(255, g));
+    d[p + 2] = Math.max(0, Math.min(255, b));
+    d[p + 3] = 255;
+  }
+  sctx.putImageData(surfImg, 0, 0);
+}
+
+function drawSurface(t) {
+  // deep base gradient under the water
   const g = ctx.createLinearGradient(0, 0, 0, H);
-  g.addColorStop(0, "#0a3d5c"); g.addColorStop(0.35, "#06263c"); g.addColorStop(0.75, "#031420"); g.addColorStop(1, "#01070d");
+  g.addColorStop(0, "#07202b");
+  g.addColorStop(0.5, "#04151d");
+  g.addColorStop(1, "#020b10");
   ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
 
-  // light shafts from the surface
+  paintSurface(t);
   ctx.save();
-  ctx.globalCompositeOperation = "screen";
-  for (let i = 0; i < 7; i++) {
-    const base = 110 + i * 175;
-    const sway = Math.sin(t * 0.22 + i * 1.7) * 70;
-    const grad = ctx.createLinearGradient(base, 0, base + sway, H * 0.95);
-    grad.addColorStop(0, "rgba(120,235,255,0.16)");
-    grad.addColorStop(0.55, "rgba(90,200,240,0.05)");
-    grad.addColorStop(1, "rgba(0,0,0,0)");
-    ctx.fillStyle = grad;
-    ctx.beginPath();
-    ctx.moveTo(base - 40, -10); ctx.lineTo(base + 55, -10);
-    ctx.lineTo(base + sway + 190, H * 0.95); ctx.lineTo(base + sway - 150, H * 0.95);
-    ctx.closePath(); ctx.fill();
-  }
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "high";
+  ctx.globalAlpha = 0.96;
+  ctx.drawImage(surf, 0, 0, GW, GH, 0, 0, W, H);
   ctx.restore();
 
-  // distant fish silhouettes
-  for (const f of fishes) {
-    ctx.save();
-    ctx.translate(f.x, f.y); ctx.scale(f.v > 0 ? f.s : -f.s, f.s);
-    ctx.globalAlpha = 0.16;
-    ctx.fillStyle = "#0b3a52";
-    ctx.beginPath();
-    ctx.ellipse(0, 0, 26, 9, 0, 0, Math.PI * 2); ctx.fill();
-    ctx.beginPath(); ctx.moveTo(-24, 0); ctx.lineTo(-40, -9); ctx.lineTo(-40, 9); ctx.closePath(); ctx.fill();
-    ctx.restore();
-  }
-
-  // bottom flora
+  // soft swell lines, drawn over the field to add scale to the water
   ctx.save();
-  ctx.globalAlpha = 0.5;
-  for (let i = 0; i < 16; i++) {
-    const bx = 40 + i * 82;
-    ctx.strokeStyle = `rgba(${20 + i % 5 * 6},${70 + i % 4 * 10},80,0.55)`;
-    ctx.lineWidth = 3 + (i % 3);
+  ctx.globalCompositeOperation = "screen";
+  for (let i = 0; i < 5; i++) {
+    const yy = 90 + i * 150;
+    ctx.strokeStyle = `rgba(150,240,255,${0.05 + 0.02 * Math.sin(t * 0.7 + i)})`;
+    ctx.lineWidth = 1.5;
     ctx.beginPath();
-    ctx.moveTo(bx, H + 4);
-    for (let s = 0; s < 5; s++) {
-      const yy = H - s * 22;
-      const xx = bx + Math.sin(t * 0.9 + i + s * 0.5) * (4 + s * 2.4);
-      ctx.lineTo(xx, yy);
+    for (let x = 0; x <= W; x += 24) {
+      const off = Math.sin(x * 0.007 + t * 0.6 + i * 1.3) * 14;
+      if (x === 0) ctx.moveTo(x, yy + off); else ctx.lineTo(x, yy + off);
     }
     ctx.stroke();
   }
   ctx.restore();
 
-  // plankton
-  for (const p of plankton) {
-    ctx.fillStyle = `rgba(150,240,255,${0.10 + 0.16 * (0.5 + 0.5 * Math.sin(t * 2 + p.ph))})`;
-    ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, 6.2832); ctx.fill();
-  }
-  // bubbles
-  for (const b of bubbles) {
-    ctx.strokeStyle = "rgba(170,240,255,0.28)"; ctx.lineWidth = 1;
-    ctx.beginPath(); ctx.arc(b.x, b.y, b.r, 0, 6.2832); ctx.stroke();
-    ctx.fillStyle = "rgba(190,245,255,0.10)"; ctx.fill();
+  // glints high on the wave crests
+  for (const gl of glints) {
+    const a = Math.max(0, Math.sin(gl.ph)) * 0.35;
+    if (a < 0.05) continue;
+    ctx.fillStyle = `rgba(220,250,255,${a})`;
+    ctx.beginPath(); ctx.arc(gl.x, gl.y, gl.s, 0, 6.2832); ctx.fill();
   }
 }
 
 // ── weather overlays ─────────────────────────────────────────────────────────
 function drawWeather(t, wx) {
-  if (wx === 1) { // acid rain: green droplets + tint
+  if (wx === 1) {
     ctx.save();
-    ctx.fillStyle = "rgba(70,200,90,0.06)"; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = "rgba(70,200,90,0.05)"; ctx.fillRect(0, 0, W, H);
     for (let i = 0; i < 90; i++) {
-      const sx = ((i * 137.5 + t * 60) % W);
-      const sy = ((i * 91.7 + t * 620) % H);
+      const sx = ((i * 137.5 + t * 60) % W), sy = ((i * 91.7 + t * 620) % H);
       ctx.strokeStyle = "rgba(150,255,140,0.35)"; ctx.lineWidth = 1.4;
       ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(sx - 3, sy + 16); ctx.stroke();
     }
     ctx.restore();
-  } else if (wx === 2) { // thunderstorm: flashes + streaks
+  } else if (wx === 2) {
     ctx.save();
-    ctx.fillStyle = "rgba(120,110,220,0.07)"; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = "rgba(120,110,220,0.06)"; ctx.fillRect(0, 0, W, H);
     if (lightning <= 0 && Math.random() < 0.008) { lightning = 1; beep(60, 0.35, "sawtooth", 0.07); }
-    if (lightning > 0) { ctx.fillStyle = `rgba(220,225,255,${lightning * 0.45})`; ctx.fillRect(0, 0, W, H); }
+    if (lightning > 0) { ctx.fillStyle = `rgba(220,225,255,${lightning * 0.4})`; ctx.fillRect(0, 0, W, H); }
     for (let i = 0; i < 60; i++) {
       const sx = ((i * 211.3 + t * 140) % W), sy = ((i * 71.1 + t * 780) % H);
       ctx.strokeStyle = "rgba(190,200,255,0.25)"; ctx.lineWidth = 1;
       ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(sx - 14, sy + 30); ctx.stroke();
     }
     ctx.restore();
-  } else if (wx === 3) { // riptide: flow streaks along current
+  } else if (wx === 3) {
     const cx = st ? st[K.CUR_X] : 30, cy = st ? st[K.CUR_Y] : 20;
     const ang = Math.atan2(cy, cx);
     ctx.save(); ctx.translate(W / 2, H / 2); ctx.rotate(ang);
-    ctx.strokeStyle = "rgba(90,220,255,0.20)"; ctx.lineWidth = 2;
+    ctx.strokeStyle = "rgba(90,220,255,0.18)"; ctx.lineWidth = 2;
     for (let i = 0; i < 26; i++) {
       const yy = -360 + i * 29;
       const off = ((t * 260 + i * 71) % 1400) - 700;
       ctx.beginPath(); ctx.moveTo(off, yy); ctx.lineTo(off + 130, yy); ctx.stroke();
     }
     ctx.restore();
-  } else if (wx === 4) { // fog
+  } else if (wx === 4) {
     ctx.save();
-    const g = ctx.createRadialGradient(W / 2, H / 2, 120, W / 2, H / 2, 820);
-    g.addColorStop(0, "rgba(10,50,66,0.10)"); g.addColorStop(1, "rgba(4,22,30,0.80)");
+    const g = ctx.createRadialGradient(W / 2, H / 2, 220, W / 2, H / 2, 900);
+    g.addColorStop(0, "rgba(10,50,66,0.0)"); g.addColorStop(1, "rgba(4,22,30,0.72)");
     ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
-    for (let i = 0; i < 8; i++) {
-      const fx = (i * 210 + t * 22) % (W + 300) - 150;
-      const fy = 120 + ((i * 97) % 480);
-      const fg = ctx.createRadialGradient(fx, fy, 10, fx, fy, 220);
-      fg.addColorStop(0, "rgba(120,190,205,0.16)"); fg.addColorStop(1, "rgba(120,190,205,0)");
-      ctx.fillStyle = fg; ctx.beginPath(); ctx.arc(fx, fy, 220, 0, 6.2832); ctx.fill();
-    }
     ctx.restore();
-  } else if (wx === 5) { // maelstrom
+  } else if (wx === 5) {
     ctx.save();
     ctx.translate(W / 2, H / 2); ctx.rotate(t * 1.1);
     for (let r = 0; r < 5; r++) {
-      ctx.strokeStyle = `rgba(255,120,220,${0.16 - r * 0.02})`;
+      ctx.strokeStyle = `rgba(255,120,220,${0.14 - r * 0.02})`;
       ctx.lineWidth = 3 + r * 2;
       ctx.beginPath(); ctx.arc(0, 0, 90 + r * 70, 0, 4.2); ctx.stroke();
     }
@@ -361,37 +391,60 @@ function drawWeather(t, wx) {
 }
 
 // ── paddles and ball ─────────────────────────────────────────────────────────
+// A paddle is a hull clearing the water: bright crest, foam skirt, wake behind it.
 function drawPaddle(x, y, h, hw, hue, isAI) {
   const top = y - h / 2;
   ctx.save();
+
+  // foam skirt: sampled from the heightfield in a ring around the paddle
+  const gx = Math.max(1, Math.min(GW - 2, Math.round(x / W * GW)));
+  const gy = Math.max(1, Math.min(GH - 2, Math.round(y / H * GH)));
+  let foam = 0;
+  for (let k = -4; k <= 4; k++) {
+    const sy = Math.max(0, Math.min(GH - 1, gy + k));
+    for (let j = -2; j <= 2; j++) {
+      const sx = Math.max(0, Math.min(GW - 1, gx + j));
+      const v = Math.abs(fl[sy * GW + sx]);
+      if (v > foam) foam = v;
+    }
+  }
+  const fa = Math.min(0.5, foam * 1.15);
+  if (fa > 0.02) {
+    ctx.globalAlpha = fa;
+    ctx.fillStyle = "rgba(210,250,255,1)";
+    rr(x - hw - 9, top - 7, hw * 2 + 18, h + 14, hw + 8); ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+
+  // body
   ctx.shadowColor = hue; ctx.shadowBlur = 26;
   const g = ctx.createLinearGradient(x - hw, 0, x + hw, 0);
-  g.addColorStop(0, "#ffffff"); g.addColorStop(0.45, hue); g.addColorStop(1, "rgba(255,255,255,0.85)");
+  g.addColorStop(0, "#ffffff"); g.addColorStop(0.45, hue); g.addColorStop(1, "rgba(255,255,255,0.9)");
   ctx.fillStyle = g;
   rr(x - hw, top, hw * 2, h, hw); ctx.fill();
   ctx.shadowBlur = 0;
-  // inner light strip
-  ctx.fillStyle = "rgba(255,255,255,0.75)";
+
+  // wet highlight
+  ctx.fillStyle = "rgba(255,255,255,0.7)";
   rr(x - 2, top + 8, 3, h - 16, 1.5); ctx.fill();
+
   if (isAI) {
-    // the rival's eye
-    const ey = y;
     ctx.fillStyle = "#0b0410";
-    ctx.beginPath(); ctx.ellipse(x, ey, 5, 12, 0, 0, 6.2832); ctx.fill();
+    ctx.beginPath(); ctx.ellipse(x, y, 5, 12, 0, 0, 6.2832); ctx.fill();
     ctx.fillStyle = "#fff";
-    ctx.beginPath(); ctx.arc(x, ey + Math.sin(time * 3) * 4, 2.6, 0, 6.2832); ctx.fill();
+    ctx.beginPath(); ctx.arc(x, y + Math.sin(time * 3) * 4, 2.6, 0, 6.2832); ctx.fill();
   }
   ctx.restore();
 }
 
 function drawBall() {
   const bx = st[K.BALL_X], by = st[K.BALL_Y], r = st[K.BALL_R];
-  // trail
+  // wake
   for (let i = 0; i < trail.length; i++) {
     const p = trail[i];
-    const a = (p.life / 0.35) * 0.5;
-    ctx.fillStyle = `rgba(120,235,255,${a})`;
-    ctx.beginPath(); ctx.arc(p.x, p.y, r * (0.35 + 0.65 * (p.life / 0.35)), 0, 6.2832); ctx.fill();
+    const a = (p.life / 0.42) * 0.42;
+    ctx.fillStyle = `rgba(190,245,255,${a})`;
+    ctx.beginPath(); ctx.arc(p.x, p.y, r * (0.3 + 0.7 * (p.life / 0.42)), 0, 6.2832); ctx.fill();
   }
   ctx.save();
   ctx.shadowColor = "#8ff0ff"; ctx.shadowBlur = 32;
@@ -400,7 +453,6 @@ function drawBall() {
   ctx.fillStyle = g;
   ctx.beginPath(); ctx.arc(bx, by, r, 0, 6.2832); ctx.fill();
   ctx.restore();
-  // speck highlight
   ctx.fillStyle = "rgba(255,255,255,0.9)";
   ctx.beginPath(); ctx.arc(bx - r * 0.35, by - r * 0.35, r * 0.22, 0, 6.2832); ctx.fill();
 }
@@ -421,14 +473,12 @@ function drawHUD(ph) {
   const wx = st[K.WX] | 0, wxT = st[K.WX_T], wxD = st[K.WX_DUR];
   const skill = st[K.AI_SKILL];
 
-  // top bar
   ctx.save();
   const tg = ctx.createLinearGradient(0, 0, 0, 70);
   tg.addColorStop(0, "rgba(2,12,20,0.85)"); tg.addColorStop(1, "rgba(2,12,20,0)");
   ctx.fillStyle = tg; ctx.fillRect(0, 0, W, 70);
   ctx.restore();
 
-  // lives (soul orbs)
   for (let i = 0; i < 3; i++) {
     const cx = 34 + i * 30, cy = 30;
     const alive = i < lives;
@@ -439,25 +489,17 @@ function drawHUD(ph) {
     if (alive) { ctx.fillStyle = "rgba(255,255,255,0.85)"; ctx.beginPath(); ctx.arc(cx - 3, cy - 3, 2.6, 0, 6.2832); ctx.fill(); }
     ctx.restore();
   }
-  if (shield >= 1) {
-    glowText("⬡ " + (shield | 0), 132, 30, "700 15px Orbitron, sans-serif", "#a06bff", "#a06bff", 12, "left");
-  }
+  if (shield >= 1) glowText("⬡ " + (shield | 0), 132, 30, "700 15px Orbitron, sans-serif", "#a06bff", "#a06bff", 12, "left");
 
-  // score + depth
   glowText("SCORE " + Math.round(score), W / 2, 26, "700 18px Orbitron, sans-serif", "#eaffff", "#5fd8ff", 12);
   glowText("DEPTH " + (depth | 0) + "  ·  RALLY " + (rally | 0) + "  ·  BEST " + (best | 0), W / 2, 50, "600 13px Rajdhani, sans-serif", "#9fe6ff", "#3aa9cf", 6);
 
-  // weather banner (top right)
   const wc = WX_COLOR[wx] || "#7fe9ff";
-  ctx.save();
-  panel(W - 292, 12, 268, 52);
-  ctx.restore();
+  ctx.save(); panel(W - 292, 12, 268, 52); ctx.restore();
   glowText(wxName(wx), W - 36, 32, "700 16px Orbitron, sans-serif", wc, wc, 10, "right");
-  // timer bar
   ctx.fillStyle = "rgba(255,255,255,0.12)"; ctx.fillRect(W - 270, 46, 230, 5);
   ctx.fillStyle = wc; ctx.fillRect(W - 270, 46, 230 * Math.max(0, 1 - wxT / Math.max(1, wxD)), 5);
 
-  // rival meter (left)
   ctx.save(); panel(16, 66, 236, 46); ctx.restore();
   glowText("ADAPTIVE RIVAL", 26, 82, "700 11px Orbitron, sans-serif", "#ff8ad8", "#ff4fa3", 8, "left");
   glowText(skillLabel(), 242, 82, "700 11px Orbitron, sans-serif", "#ffe6f7", "#ff4fa3", 8, "right");
@@ -466,7 +508,6 @@ function drawHUD(ph) {
   sg.addColorStop(0, "#4fd4ff"); sg.addColorStop(0.5, "#ffd166"); sg.addColorStop(1, "#ff4d6d");
   ctx.fillStyle = sg; ctx.fillRect(26, 94, 214 * Math.max(0, Math.min(1, skill)), 6);
 
-  // upgrade chips (bottom left)
   let ux = 22;
   for (let i = 0; i < 10; i++) {
     const n = st[K.UP + i] | 0;
@@ -486,8 +527,7 @@ function drawHUD(ph) {
 // ── title / choice / over screens ────────────────────────────────────────────
 function drawTitle(t) {
   ctx.save();
-  ctx.fillStyle = "rgba(2,12,20,0.55)"; ctx.fillRect(0, 0, W, H);
-  // rays behind the title
+  ctx.fillStyle = "rgba(2,12,20,0.5)"; ctx.fillRect(0, 0, W, H);
   ctx.translate(W / 2, 250); ctx.rotate(t * 0.25);
   for (let i = 0; i < 14; i++) {
     ctx.rotate(Math.PI * 2 / 14);
@@ -498,13 +538,12 @@ function drawTitle(t) {
 
   glowText("PONG", W / 2, 210, "900 150px Bangers, cursive", "#ffffff", "#4fe3ff", 40);
   glowText("ABYSSAL RALLY", W / 2, 330, "900 64px Bangers, cursive", "#ff7ad1", "#ff2fa0", 30);
-  glowText("深淵のラリー", W / 2, 392, "700 30px 'Noto Sans JP', sans-serif", "#9fe6ff", "#39c9ff", 14);
-  glowText("UNDERWATER · ROGUELIKE · ADAPTIVE RIVAL", W / 2, 440, "600 16px Orbitron, sans-serif", "#7fd4e6", "#2c9ec2", 8);
+  glowText("海面のラリー", W / 2, 392, "700 30px 'Noto Sans JP', sans-serif", "#9fe6ff", "#39c9ff", 14);
+  glowText("ON THE WATER SURFACE · ROGUELIKE · ADAPTIVE RIVAL", W / 2, 440, "600 15px Orbitron, sans-serif", "#7fd4e6", "#2c9ec2", 8);
 
   const pulse = 0.5 + 0.5 * Math.sin(t * 4);
   glowText("PRESS SPACE  /  TAP TO DIVE", W / 2, 528, `700 ${20 + pulse * 4}px Orbitron, sans-serif`, "#ffffff", "#5fe0ff", 18);
-
-  glowText("↑↓ / W S  or  drag  ·  choose 1 2 3", W / 2, 590, "500 15px Rajdhani, sans-serif", "#9fc6d4", "#2c9ec2", 4);
+  glowText("↑↓ · W S · MOUSE WHEEL · drag   ·   choose 1 2 3", W / 2, 590, "500 15px Rajdhani, sans-serif", "#9fc6d4", "#2c9ec2", 4);
   glowText("SIM CORE WRITTEN IN BLOOD  →  WASM32", W / 2, 668, "600 12px Orbitron, sans-serif", "#ff8ad8", "#ff2fa0", 8);
 }
 
@@ -538,7 +577,6 @@ function drawChoice() {
     glowText(UP_GLYPH[id], x + cardW / 2, y + 60, "700 54px Rajdhani, sans-serif", hue, hue, 20);
     glowText(UP_NAMES[id], x + cardW / 2, y + 128, "700 22px Orbitron, sans-serif", "#ffffff", hue, 12);
 
-    // wrap description
     const desc = upDesc(id);
     ctx.font = "500 16px Rajdhani, sans-serif"; ctx.textAlign = "center"; ctx.textBaseline = "top";
     ctx.fillStyle = "#bfe7f4";
@@ -546,7 +584,6 @@ function drawChoice() {
 
     glowText(owned > 0 ? "OWNED ×" + owned : "NEW", x + cardW / 2, y + cardH - 64, "600 13px Orbitron, sans-serif", owned > 0 ? "#8fd6e8" : "#ffd166", owned > 0 ? "#2c9ec2" : "#ffb347", 6);
 
-    // key badge
     ctx.save();
     ctx.fillStyle = hue; ctx.globalAlpha = 0.9;
     rr(x + 14, y + 14, 34, 34, 6); ctx.fill();
@@ -570,11 +607,11 @@ function wrapText(text, cx, y, maxW, lh) {
 
 function drawOver(t) {
   ctx.save();
-  ctx.fillStyle = "rgba(2,10,18,0.78)"; ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = "rgba(2,10,18,0.76)"; ctx.fillRect(0, 0, W, H);
   ctx.restore();
 
   glowText("YOU SANK", W / 2, 220, "900 110px Bangers, cursive", "#ff5a7a", "#ff1f4a", 36);
-  glowText("深淵に沈む", W / 2, 300, "700 26px 'Noto Sans JP', sans-serif", "#ff9fb2", "#ff1f4a", 10);
+  glowText("波間に沈む", W / 2, 300, "700 26px 'Noto Sans JP', sans-serif", "#ff9fb2", "#ff1f4a", 10);
   glowText("DEPTH " + (st[K.DEPTH] | 0), W / 2, 370, "700 34px Orbitron, sans-serif", "#ffffff", "#4fe3ff", 16);
   glowText("SCORE " + Math.round(st[K.SCORE]), W / 2, 420, "700 24px Orbitron, sans-serif", "#9fe6ff", "#2c9ec2", 10);
   glowText("BEST RALLY " + (st[K.BEST] | 0) + "   ·   POINTS " + (st[K.PTS_P] | 0), W / 2, 462, "600 16px Orbitron, sans-serif", "#7fd4e6", "#2c9ec2", 6);
@@ -591,22 +628,15 @@ function draw(dt, ph) {
   if (shake > 0) ctx.translate(rnd(-shake, shake), rnd(-shake, shake));
 
   const wx = st[K.WX] | 0;
-  drawSea(time);
+  drawSurface(time);
   drawWeather(time, wx);
 
-  // arena glow floor
-  ctx.save();
-  const fg = ctx.createLinearGradient(0, H - 120, 0, H);
-  fg.addColorStop(0, "rgba(60,200,255,0)"); fg.addColorStop(1, "rgba(60,200,255,0.08)");
-  ctx.fillStyle = fg; ctx.fillRect(0, H - 120, W, 120);
-  ctx.restore();
-
-  // centre line (dashed, anime-glow)
+  // the pitch line across the surface
   if (ph !== PH_TITLE && ph !== PH_CHOICE && ph !== PH_OVER) {
     ctx.save();
     ctx.setLineDash([14, 16]);
     ctx.lineDashOffset = -time * 40;
-    ctx.strokeStyle = "rgba(130,235,255,0.22)"; ctx.lineWidth = 3;
+    ctx.strokeStyle = "rgba(170,245,255,0.30)"; ctx.lineWidth = 3;
     ctx.beginPath(); ctx.moveTo(W / 2, 0); ctx.lineTo(W / 2, H); ctx.stroke();
     ctx.restore();
   }
@@ -614,13 +644,10 @@ function draw(dt, ph) {
   const showPlay = ph !== PH_TITLE && ph !== PH_OVER;
 
   if (showPlay) {
-    // paddles
-    const ph2 = st[K.PLY_H], ah = st[K.AI_H];
-    drawPaddle(PAD_X, st[K.PLY_Y], ph2, PAD_HW, "#5fe8ff", false);
-    drawPaddle(AI_X, st[K.AI_Y], ah, PAD_HW, "#ff5ac8", true);
+    drawPaddle(PAD_X, st[K.PLY_Y], st[K.PLY_H], PAD_HW, "#5fe8ff", false);
+    drawPaddle(AI_X, st[K.AI_Y], st[K.AI_H], PAD_HW, "#ff5ac8", true);
     if (ph === PH_PLAY || ph === PH_POINT || ph === PH_SERVE) drawBall();
 
-    // sparks
     for (const s of sparks) {
       const a = Math.max(0, s.life / s.max);
       ctx.save();
@@ -633,12 +660,7 @@ function draw(dt, ph) {
 
   ctx.restore(); // shake
 
-  // full-screen flash on score
-  if (flash > 0) {
-    ctx.fillStyle = `rgba(180,245,255,${flash * 0.5})`;
-    ctx.fillRect(0, 0, W, H);
-  }
-
+  if (flash > 0) { ctx.fillStyle = `rgba(180,245,255,${flash * 0.5})`; ctx.fillRect(0, 0, W, H); }
   if (showPlay) drawHUD(ph);
 
   if (ph === PH_TITLE) drawTitle(time);
@@ -652,11 +674,8 @@ function draw(dt, ph) {
   }
 }
 
-// optional demo autopilot for screenshots: ?auto=1
 const AUTO = new URLSearchParams(location.search).has("auto");
-if (AUTO) {
-  window.__auto = true;
-}
+if (AUTO) window.__auto = true;
 
 boot().catch((err) => {
   const el = document.getElementById("loading");

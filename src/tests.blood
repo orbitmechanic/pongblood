@@ -2,9 +2,58 @@ namespace pong;
 
 test "init and tick" {
     let s: [f32; 64] = [0.0; 64]
+    let fl: [f32; 28800] = [0.0; 28800]
     pg_init(mut s, 12345)
     assert s[S_PHASE] == PH_TITLE
     assert s[S_LIVES] == 3.0
-    let ph: f32 = pg_tick(mut s, 1.0 / 60.0, 0.0, 1)
+    let ph: f32 = pg_tick(mut s, mut fl, 1.0 / 60.0, 0.0, 1)
     assert ph == PH_SERVE
+}
+
+test "swept paddle cannot be tunnelled" {
+    // ball well inside the tick step and fast: old code stepped over the paddle
+    let s: [f32; 64] = [0.0; 64]
+    let fl: [f32; 28800] = [0.0; 28800]
+    pg_init(mut s, 7)
+    pg_tick(mut s, mut fl, 1.0 / 60.0, 0.0, 1)
+    s[S_PHASE] = PH_PLAY
+    s[S_BALL_X] = 120.0
+    s[S_BALL_Y] = 360.0
+    s[S_BALL_VX] = -4000.0
+    s[S_BALL_VY] = 0.0
+    s[S_PLY_Y] = 360.0
+    s[S_PLY_H] = 300.0
+    let before: f32 = s[S_RALLY]
+    pg_tick(mut s, mut fl, 1.0 / 60.0, 0.0, 0)
+    assert s[S_RALLY] > before
+    assert s[S_BALL_VX] > 0.0
+}
+
+test "paddle height changes the hit box" {
+    // a ball that passes only the tall paddle
+    let s: [f32; 64] = [0.0; 64]
+    let fl: [f32; 28800] = [0.0; 28800]
+    pg_init(mut s, 9)
+    pg_tick(mut s, mut fl, 1.0 / 60.0, 0.0, 1)
+    s[S_PHASE] = PH_PLAY
+    s[S_PLY_Y] = 360.0
+    s[S_PLY_H] = 250.0
+    s[S_BALL_X] = 120.0
+    s[S_BALL_Y] = 470.0
+    s[S_BALL_VX] = -2000.0
+    s[S_BALL_VY] = 0.0
+    let before: f32 = s[S_RALLY]
+    pg_tick(mut s, mut fl, 1.0 / 60.0, 0.0, 0)
+    assert s[S_RALLY] > before
+}
+
+test "fluid responds to an impulse and decays" {
+    let f: [f32; 28800] = [0.0; 28800]
+    fluid_impulse(mut f, 640.0, 360.0, 60.0, 0.5)
+    assert fluid_energy(f) > 0.4
+    fluid_clear(mut f)
+    let f2: [f32; 28800] = [0.0; 28800]
+    fluid_impulse(mut f2, 640.0, 360.0, 60.0, 0.5)
+    for i in 0..60 { fluid_step(mut f2) }
+    assert fluid_energy(f2) < 0.5
 }

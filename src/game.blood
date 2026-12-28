@@ -5,6 +5,10 @@ priv const SERVE_DELAY: f32 = 1.1
 priv const POINT_DELAY: f32 = 1.3
 priv const LIVES_START: f32 = 3.0
 
+// The plane the ball's leading edge reaches when it meets a paddle face.
+priv const PLY_PLANE: f32 = PAD_X + PAD_HW + BALL_R
+priv const AI_PLANE: f32 = AI_X - PAD_HW - BALL_R
+
 pub fn reset(mut s: [f32], seed: u32) {
     for i in 0..s.len() { s[i] = 0.0 }
     s[S_RNG] = std.f32.from_bits(if seed == 0 { 0x9e3779b9 } else { seed })
@@ -61,7 +65,28 @@ priv fn serve(mut s: [f32], dir: f32) {
     s[S_PHASE_T] = 0.0
 }
 
-pub fn tick(mut s: [f32], dt: f32, input: f32, action: u32) -> f32 {
+// Swept test against the vertical plane at `plane`: the ball crosses it during
+// this step if its leading edge passes the plane going the right way. Returns
+// the hit fraction t in 0..1, or -1 when there is no crossing.
+priv fn sweep_plane(bx: f32, bx2: f32, plane: f32, moving_right: bool) -> f32 {
+    if moving_right {
+        if bx + BALL_R <= plane && bx2 + BALL_R >= plane {
+            let span: f32 = (bx2 - bx)
+            if span > 0.0001 { return (plane - BALL_R - bx) / span }
+        }
+    } else {
+        if bx - BALL_R >= plane && bx2 - BALL_R <= plane {
+            let span2: f32 = (bx - bx2)
+            if span2 > 0.0001 { return (bx - BALL_R - plane) / span2 }
+        }
+    }
+    -1.0
+}
+
+// The y the ball has at fraction t of this step.
+priv fn y_at(by: f32, vy: f32, d: f32, t: f32) -> f32 { by + vy * d * t }
+
+pub fn tick(mut s: [f32], mut fl: [f32], dt: f32, input: f32, action: u32) -> f32 {
     let d: f32 = clampf(dt, 0.0, 0.05)
     s[S_T] = s[S_T] + d
     s[S_PHASE_T] = s[S_PHASE_T] + d
@@ -71,27 +96,26 @@ pub fn tick(mut s: [f32], dt: f32, input: f32, action: u32) -> f32 {
     if s[S_WX_T] > s[S_WX_DUR] {
         roll_weather(mut s, s[S_DEPTH])
     }
+    s[S_RAIN_T] = s[S_RAIN_T] + d
 
     let ph: f32 = s[S_PHASE]
 
     if ph == PH_TITLE {
-        // gentle attract-mode motion
         s[S_PLY_Y] = CY + std.f32.sin(s[S_T] * 1.3) * 140.0
         s[S_AI_Y] = CY + std.f32.sin(s[S_T] * 1.1 + 2.0) * 140.0
-        if action == 1 {
-            start_run(mut s)
-        }
+        fluid_step(mut fl)
+        if action == 1 { start_run(mut s) }
         return s[S_PHASE]
     }
 
     if ph == PH_OVER {
-        if action == 1 {
-            start_run(mut s)
-        }
+        fluid_step(mut fl)
+        if action == 1 { start_run(mut s) }
         return s[S_PHASE]
     }
 
     if ph == PH_CHOICE {
+        fluid_step(mut fl)
         if action >= 2 && action <= 4 {
             let pick: u64 = S_CHOICE1 + (action - 2).to_u64()
             let id: u32 = s[pick].to_u32()
@@ -110,12 +134,16 @@ pub fn tick(mut s: [f32], dt: f32, input: f32, action: u32) -> f32 {
     s[S_PLY_VY] = pvy
     let half: f32 = s[S_PLY_H] * 0.5
     let py: f32 = s[S_PLY_Y] + pvy * d
-    // weather nudges the player's paddle too, unless anchored
     let wf: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
     weather_force(s, PAD_X, py, d, mut wf)
     let sus: f32 = weather_susceptibility(s)
-    py = py + wf[1] * sus * 0.5
-    s[S_PLY_Y] = clampf(py, half, H - half)
+    let py2: f32 = py + wf[1] * sus * 0.5
+    s[S_PLY_Y] = clampf(py2, half, H - half)
+
+    // paddle motion disturbs the surface
+    if absf(pvy) > 8.0 {
+        fluid_impulse(mut fl, PAD_X, s[S_PLY_Y], 54.0, absf(pvy) * 0.00022)
+    }
 
     // ── serve countdown ──────────────────────────────────────────────────────
     if ph == PH_SERVE {
@@ -126,6 +154,7 @@ pub fn tick(mut s: [f32], dt: f32, input: f32, action: u32) -> f32 {
         s[S_AI_H] = ai_paddle_h(s)
         let h2: f32 = s[S_AI_H] * 0.5
         s[S_AI_Y] = clampf(s[S_AI_Y] + (CY - s[S_AI_Y]) * clampf(d * 2.0, 0.0, 1.0), h2, H - h2)
+        fluid_step(mut fl)
         return s[S_PHASE]
     }
 
@@ -140,6 +169,7 @@ pub fn tick(mut s: [f32], dt: f32, input: f32, action: u32) -> f32 {
                 s[S_PHASE_T] = 0.0
             }
         }
+        fluid_step(mut fl)
         return s[S_PHASE]
     }
 
@@ -156,80 +186,110 @@ pub fn tick(mut s: [f32], dt: f32, input: f32, action: u32) -> f32 {
     // weather on the ball
     weather_force(s, bx, by, d, mut wf)
     let wscale: f32 = sus
-    vx = vx + wf[0] * wscale * 1.4
-    vy = vy + wf[1] * wscale * 1.4
+    let nvx: f32 = vx + wf[0] * wscale * 1.4 + s[S_SPIN] * sin01(s[S_T]) * d
+    let nvy: f32 = vy + wf[1] * wscale * 1.4
 
-    // spin drifts the ball continuously
-    vx = vx + s[S_SPIN] * sin01(s[S_T]) * d
+    // where the ball will be at the end of this step, before collisions
+    let bx2: f32 = bx + nvx * d
+    let by2: f32 = by + nvy * d
 
-    // paddle deflection: the paddle's velocity and the hit offset curve the shot
-    let pw_top: f32 = s[S_PLY_Y] - half
-    let pw_bot: f32 = s[S_PLY_Y] + half
-    if vx < 0.0 && bx - r <= PAD_X + PAD_HW && bx - r >= PAD_X - 6.0 && by + r >= pw_top && by - r <= pw_bot {
-        let off: f32 = (by - s[S_PLY_Y]) / (half + 0.001)
-        let sp: f32 = std.f32.sqrt(vx * vx + vy * vy) * 1.025
-        let ang: f32 = off * 1.05 + clampf(s[S_PLY_VY] * 0.0006, -0.5, 0.5)
-        vx = sp * std.f32.cos(ang) * 0.5
-        let newvx: f32 = std.f32.abs(sp * std.f32.cos(ang))
-        vx = newvx
-        vy = sp * std.f32.sin(ang)
-        s[S_SPIN] = s[S_SPIN] + (off * 20.0 + s[S_PLY_VY] * 0.02)
-        bx = PAD_X + PAD_HW + r + 0.5
-        s[S_RALLY] = s[S_RALLY] + 1.0
-        s[S_HITS] = s[S_HITS] + 1.0
-        s[S_LAST_HIT] = 1.0
-        // surge: a paddle hit charges a burst that shoves the ball harder
-        if surge(s) > 0.0 && s[S_RALLY].to_u32() % 3 == 0 {
-            vx = vx * 1.06
-            vy = vy * 1.06
+    let hit_ply: f32 = sweep_plane(bx, bx2, PLY_PLANE, false)
+    let hit_ai: f32 = sweep_plane(bx, bx2, AI_PLANE, true)
+
+    let out_bx: f32 = bx2
+    let out_by: f32 = by2
+    let out_vx: f32 = nvx
+    let out_vy: f32 = nvy
+
+    // ── player paddle (swept: cannot be tunnelled at any speed) ──────────────
+    if hit_ply >= 0.0 {
+        let hy: f32 = y_at(by, nvy, d, hit_ply)
+        let pw_top: f32 = s[S_PLY_Y] - half
+        let pw_bot: f32 = s[S_PLY_Y] + half
+        if hy + r >= pw_top && hy - r <= pw_bot {
+            let off: f32 = clampf((hy - s[S_PLY_Y]) / (half + 0.001), -1.0, 1.0)
+            let sp: f32 = std.f32.sqrt(nvx * nvx + nvy * nvy) * 1.025
+            let ang: f32 = off * 1.05 + clampf(s[S_PLY_VY] * 0.0006, -0.5, 0.5)
+            out_vx = std.f32.abs(sp * std.f32.cos(ang))
+            out_vy = sp * std.f32.sin(ang)
+            s[S_SPIN] = s[S_SPIN] + (off * 20.0 + s[S_PLY_VY] * 0.02)
+            out_bx = PLY_PLANE + 0.5
+            out_by = hy
+            s[S_RALLY] = s[S_RALLY] + 1.0
+            s[S_HITS] = s[S_HITS] + 1.0
+            s[S_LAST_HIT] = 1.0
+            if surge(s) > 0.0 && s[S_RALLY].to_u32() % 3 == 0 {
+                out_vx = out_vx * 1.06
+                out_vy = out_vy * 1.06
+            }
+            fluid_impulse(mut fl, PAD_X, hy, 80.0, 0.10 + std.f32.abs(sp) * 0.00010)
         }
     }
 
-    // AI paddle
-    let ah: f32 = s[S_AI_H]
-    let a_top: f32 = s[S_AI_Y] - ah * 0.5
-    let a_bot: f32 = s[S_AI_Y] + ah * 0.5
-    if vx > 0.0 && bx + r >= AI_X - PAD_HW && bx + r <= AI_X + 14.0 && by + r >= a_top && by - r <= a_bot {
-        let off2: f32 = (by - s[S_AI_Y]) / (ah * 0.5 + 0.001)
-        let sp2: f32 = std.f32.sqrt(vx * vx + vy * vy) * 1.02
-        // the rival aims away from where the player is standing
-        let aim: f32 = clampf(off2 * 0.8 + (CY - s[S_PLY_Y]) / H * 0.9, -1.0, 1.0)
-        let ang2: f32 = aim * 0.85
-        vx = -std.f32.abs(sp2 * std.f32.cos(ang2))
-        vy = sp2 * std.f32.sin(ang2)
-        s[S_RALLY] = s[S_RALLY] + 1.0
-        bx = AI_X - PAD_HW - r - 0.5
-        s[S_LAST_HIT] = 2.0
+    // ── AI paddle (swept too) ─────────────────────────────────────────────────
+    if hit_ai >= 0.0 {
+        let hy2: f32 = y_at(by, nvy, d, hit_ai)
+        let ah: f32 = s[S_AI_H]
+        let a_top: f32 = s[S_AI_Y] - ah * 0.5
+        let a_bot: f32 = s[S_AI_Y] + ah * 0.5
+        if hy2 + r >= a_top && hy2 - r <= a_bot {
+            let off2: f32 = clampf((hy2 - s[S_AI_Y]) / (ah * 0.5 + 0.001), -1.2, 1.2)
+            let sp2: f32 = std.f32.sqrt(nvx * nvx + nvy * nvy) * 1.02
+            let aim: f32 = clampf(off2 * 0.8 + (CY - s[S_PLY_Y]) / H * 0.9, -1.0, 1.0)
+            let ang2: f32 = aim * 0.85
+            out_vx = -std.f32.abs(sp2 * std.f32.cos(ang2))
+            out_vy = sp2 * std.f32.sin(ang2)
+            out_bx = AI_PLANE - 0.5
+            out_by = hy2
+            s[S_RALLY] = s[S_RALLY] + 1.0
+            s[S_LAST_HIT] = 2.0
+            fluid_impulse(mut fl, AI_X, hy2, 80.0, 0.10 + std.f32.abs(sp2) * 0.00010)
+        }
     }
 
-    // integrate
-    bx = bx + vx * d
-    by = by + vy * d
-
-    // top and bottom walls
-    if by - r < 0.0 {
-        by = r
-        vy = std.f32.abs(vy) * 0.98
+    // ── walls: also swept, so a fast ball cannot step outside the arena ───────
+    let top_y: f32 = BALL_R
+    let bot_y: f32 = H - BALL_R
+    if out_vy < 0.0 && out_by - r < 0.0 {
+        out_by = top_y
+        out_vy = std.f32.abs(out_vy) * 0.98
         s[S_LAST_HIT] = 3.0
+        fluid_impulse(mut fl, out_bx, 12.0, 90.0, 0.07)
     }
-    if by + r > H {
-        by = H - r
-        vy = -std.f32.abs(vy) * 0.98
+    if out_vy > 0.0 && out_by + r > H {
+        out_by = bot_y
+        out_vy = -std.f32.abs(out_vy) * 0.98
         s[S_LAST_HIT] = 3.0
+        fluid_impulse(mut fl, out_bx, H - 12.0, 90.0, 0.07)
     }
 
-    s[S_BALL_X] = bx
-    s[S_BALL_Y] = by
-    s[S_BALL_VX] = vx
-    s[S_BALL_VY] = vy
+    // the moving ball drags a wake across the surface
+    fluid_impulse(mut fl, out_bx, out_by, 30.0, 0.020 + (std.f32.abs(out_vx) + std.f32.abs(out_vy)) * 0.000010)
+
+    // rain and storm hammer the surface with random drops (no shared RNG: derived from the rain clock)
+    if s[S_WX] == WX_RAIN {
+        let r1: f32 = absf(std.f32.sin(s[S_RAIN_T] * 97.13))
+        let r2: f32 = absf(std.f32.sin(s[S_RAIN_T] * 41.77 + 1.3))
+        if r1 < 0.09 { fluid_impulse(mut fl, r2 * W, r1 * 400.0, 46.0, 0.12) }
+    } else if s[S_WX] == WX_STORM {
+        let r1: f32 = absf(std.f32.sin(s[S_RAIN_T] * 131.7))
+        let r2: f32 = absf(std.f32.sin(s[S_RAIN_T] * 57.31 + 0.7))
+        if r1 < 0.16 { fluid_impulse(mut fl, r2 * W, r1 * 300.0, 52.0, 0.18) }
+    }
+
+    s[S_BALL_X] = out_bx
+    s[S_BALL_Y] = out_by
+    s[S_BALL_VX] = out_vx
+    s[S_BALL_VY] = out_vy
+
+    fluid_step(mut fl)
 
     // ── scoring ───────────────────────────────────────────────────────────────
-    if bx + r < 0.0 {
-        // the rival scored
+    if out_bx + r < 0.0 {
         s[S_PTS_A] = s[S_PTS_A] + 1.0
         s[S_BEST] = maxf(s[S_BEST], s[S_RALLY])
+        fluid_impulse(mut fl, 8.0, out_by, 120.0, 0.16)
         if s[S_SHIELD] >= 1.0 {
-            // a ward shell takes the hit instead of a life
             s[S_SHIELD] = s[S_SHIELD] - 1.0
             s[S_PHASE] = PH_SERVE
             s[S_PHASE_T] = 0.0
@@ -247,8 +307,7 @@ pub fn tick(mut s: [f32], dt: f32, input: f32, action: u32) -> f32 {
         }
         return s[S_PHASE]
     }
-    if bx - r > W {
-        // the player scored a point
+    if out_bx - r > W {
         s[S_PTS_P] = s[S_PTS_P] + 1.0
         s[S_DEPTH] = s[S_DEPTH] + 1.0
         s[S_BEST] = maxf(s[S_BEST], s[S_RALLY])
@@ -257,6 +316,7 @@ pub fn tick(mut s: [f32], dt: f32, input: f32, action: u32) -> f32 {
         ai_adapt(mut s, true, s[S_RALLY])
         s[S_PHASE] = PH_POINT
         s[S_PHASE_T] = 0.0
+        fluid_impulse(mut fl, W - 8.0, out_by, 120.0, 0.16)
         return s[S_PHASE]
     }
 
